@@ -8,6 +8,7 @@ import org.json.JSONObject
  * [TRACE: DOCS/MVP_CHECKLIST.md] P0 Gemini multi-turn tool fix.
  */
 object GeminiMessageCodec {
+    const val SIGNATURE_FIELD = "_gemini_signature"
 
     fun convertMessages(messages: JSONArray): JSONArray {
         val contents = JSONArray()
@@ -60,6 +61,10 @@ object GeminiMessageCodec {
                                     put("args", input)
                                 },
                             )
+                            // Gemini 3 rejects follow-ups that drop the signature it issued.
+                            if (part.has(SIGNATURE_FIELD)) {
+                                put("thoughtSignature", part.getString(SIGNATURE_FIELD))
+                            }
                         },
                     )
                 }

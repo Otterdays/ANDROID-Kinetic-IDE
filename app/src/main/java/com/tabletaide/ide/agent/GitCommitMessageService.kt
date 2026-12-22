@@ -2,7 +2,6 @@ package com.tabletaide.ide.agent
 
 import com.tabletaide.ide.IdeConstants
 import com.tabletaide.ide.data.LlmProviderStore
-import kotlinx.coroutines.flow.collect
 import org.json.JSONArray
 import org.json.JSONObject
 import javax.inject.Inject
@@ -36,8 +35,7 @@ class GitCommitMessageService @Inject constructor(
             when (event) {
                 is StreamEvent.TextDelta -> textBuffer.append(event.text)
                 is StreamEvent.Failure -> failure = event.message
-                is StreamEvent.ToolUseComplete -> Unit
-                is StreamEvent.Finished -> Unit
+                else -> Unit
             }
         }
         failure?.let { return Result.failure(IllegalStateException(it)) }

@@ -30,8 +30,10 @@ Design reference (Kinetic Syntax — `stitch_sample_1`):
 | Area | What’s in the app |
 |------|-------------------|
 | **Workspace** | Startup gateway, recent workspaces, starter projects, SAF-backed open folder flow, inline capability banners |
-| **Editor** | Multi-tab surface, undo/redo, autosave, dirty guards, large-file fallback, line gutter + breadcrumbs |
+| **Editor** | Multi-tab, undo/redo, autosave, find & replace, go to line, auto-indent, syntax colours for ~25 languages, word wrap, font size, symbol row for touch keyboards |
 | **Agent** | Claude, Gemini, OpenAI, Grok, and OpenRouter — filterable model picker, in-app API keys, prompt enhancement, tool cards, receipts, apply/revert for file edits |
+| **Search** | Text search across the workspace, tap a hit to jump to the line |
+| **Layout** | Tablet split panes with collapsible sidebar, terminal and agent; bottom-bar layout on phones |
 | **Tools** | `list_files`, `read_file`, `write_file`, `edit_file`, `search_files`, `create_directory`, `rename_path`, `delete_path`, `run_command` |
 | **Git** | HTTPS token clone, saved auth, repo status, AI commit messages, commit, tracked-branch push |
 | **Shell** | In-app workspace runner with execute, rerun, cancel, clear, and terminal/output/debug panes |
@@ -48,6 +50,8 @@ and Rust/NDK core — see [`claude_ide_recommendation.html`](claude_ide_recommen
   filesystem paths and usually need Android **All files access**.
 - The runner uses Android-accessible `/system/bin/sh`; it is intentionally a bounded foreground
   command runner, not yet a PTY terminal or debugger host.
+- Files of a few thousand lines get slow to type in, because Compose lays out the whole file on each
+  keystroke. Syntax colours switch off above 50,000 characters.
 - LSP, diagnostics, go-to-definition, hover, and richer project-wide navigation are still roadmap
   work.
 - GitHub HTTPS push needs a PAT with **`repo`** scope (or host-equivalent write access).
@@ -95,14 +99,15 @@ Full ship checklist: [`DOCS/MVP_CHECKLIST.md`](DOCS/MVP_CHECKLIST.md).
 | Requirement | Notes |
 |-------------|--------|
 | **JDK 17+** | Must be a **full JDK** (`jlink` on `PATH` / `bin`) — AGP 9 uses it for `androidJdkImage` |
-| **Android SDK** | e.g. Android Studio or `sdkmanager`; `compileSdk` / `targetSdk` **35** |
+| **Android SDK** | e.g. Android Studio or `sdkmanager`; `compileSdk` **36**, `targetSdk` **35** |
 | **Network** | First resolve of Maven/Google artifacts |
 
 ### Cursor / VS Code and “`jlink` does not exist”
 
-The Red Hat Java extension can run Gradle on a **bundled JRE** without `jlink`. This repo sets:
+The Red Hat Java extension can run Gradle on a **bundled JRE** without `jlink`. Point it at a full JDK. The paths below
+are Windows examples, so adjust them. For Gradle itself, set `JAVA_HOME`, or `org.gradle.java.home` in
+`~/.gradle/gradle.properties` (not in this repo, where it breaks every other machine):
 
-- [`gradle.properties`](gradle.properties) → `org.gradle.java.home` (adjust path for your machine; Linux/macOS/CI may need a different JDK path)
 - [`.vscode/settings.json`](.vscode/settings.json) → `java.import.gradle.java.home` and `java.jdt.ls.java.home`
 
 After changing JDK settings: **Java: Clean Java Language Server Workspace** (or reload window) and `gradlew --stop`.

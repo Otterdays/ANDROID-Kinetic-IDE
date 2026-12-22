@@ -1,5 +1,6 @@
 package com.tabletaide.ide.data
 
+import com.tabletaide.ide.agent.SseTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -21,35 +22,48 @@ class LlmModelFetchService @Inject constructor(
             when (provider) {
                 LlmProvider.OPENROUTER -> fetchOpenRouterModels(apiKey)
                 LlmProvider.GEMINI -> fetchGeminiModels(apiKey)
-                LlmProvider.ANTHROPIC,
-                LlmProvider.OPENAI,
-                LlmProvider.GROK,
-                -> Result.success(emptyList())
+                LlmProvider.ANTHROPIC -> fetchSimple(
+                    Request.Builder()
+                        .url("https://api.anthropic.com/v1/models?limit=100")
+                        .addHeader("x-api-key", apiKey)
+                        .addHeader("anthropic-version", "2023-06-01"),
+                    ProviderModelParsers::parseAnthropic,
+                )
+                LlmProvider.OPENAI -> fetchSimple(
+                    Request.Builder()
+                        .url("https://api.openai.com/v1/models")
+                        .addHeader("Authorization", "Bearer $apiKey"),
+                    ProviderModelParsers::parseOpenAi,
+                )
+                LlmProvider.GROK -> fetchSimple(
+                    Request.Builder()
+                        .url("https://api.x.ai/v1/models")
+                        .addHeader("Authorization", "Bearer $apiKey"),
+                    ProviderModelParsers::parseGrok,
+                )
             }
         }
 
-    private fun fetchOpenRouterModels(apiKey: String): Result<List<LlmModelOption>> {
-        val request = Request.Builder()
+    private fun fetchOpenRouterModels(apiKey: String): Result<List<LlmModelOption>> = fetchSimple(
+        Request.Builder()
             .url("https://openrouter.ai/api/v1/models")
-            .addHeader("Authorization", "Bearer $apiKey")
-            .get()
-            .build()
-        return try {
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return Result.failure(
-                        IllegalStateException("OpenRouter models HTTP ${response.code}"),
-                    )
-                }
-                val body = response.body?.string().orEmpty()
-                if (body.isBlank()) {
-                    return Result.failure(IllegalStateException("OpenRouter models response was empty"))
-                }
-                Result.success(OpenRouterModelParser.parse(body))
+            .addHeader("Authorization", "Bearer $apiKey"),
+    ) { OpenRouterModelParser.parse(it) }
+
+    private fun fetchSimple(
+        request: Request.Builder,
+        parse: (String) -> List<LlmModelOption>,
+    ): Result<List<LlmModelOption>> = try {
+        httpClient.newCall(request.get().build()).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (response.isSuccessful) {
+                Result.success(parse(body))
+            } else {
+                Result.failure(IllegalStateException(SseTransport.httpErrorMessage(response.code, body)))
             }
-        } catch (e: Exception) {
-            Result.failure(e)
         }
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     private fun fetchGeminiModels(apiKey: String): Result<List<LlmModelOption>> {
@@ -60,20 +74,21 @@ class LlmModelFetchService @Inject constructor(
             while (pages < MAX_GEMINI_PAGES) {
                 val urlBuilder = StringBuilder(
                     "https://generativelanguage.googleapis.com/v1beta/models" +
-                        "?key=$apiKey&pageSize=$GEMINI_PAGE_SIZE",
+                        "?pageSize=$GEMINI_PAGE_SIZE",
                 )
                 if (!pageToken.isNullOrBlank()) {
                     urlBuilder.append("&pageToken=").append(pageToken)
                 }
                 val request = Request.Builder()
                     .url(urlBuilder.toString())
+                    .addHeader("x-goog-api-key", apiKey)
                     .get()
                     .build()
                 httpClient.newCall(request).execute().use { response ->
                     val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
                         return Result.failure(
-                            IllegalStateException("Gemini models HTTP ${response.code}: $body"),
+                            IllegalStateException(SseTransport.httpErrorMessage(response.code, body)),
                         )
                     }
                     val page = GeminiModelParser.parsePage(body)

@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.tabletaide.ide.IdeConstants
 import com.tabletaide.ide.agent.LlmClientResolver
 import com.tabletaide.ide.agent.PromptEnhancementService
+import com.tabletaide.ide.agent.AssistantReplyBuilder
 import com.tabletaide.ide.agent.StreamEvent
 import com.tabletaide.ide.agent.ToolRouter
 import com.tabletaide.ide.data.AgentAuditStore
@@ -28,6 +29,7 @@ import com.tabletaide.ide.data.ProviderModelSection
 import com.tabletaide.ide.data.ProviderModelStatus
 import com.tabletaide.ide.data.LlmModelFetchService
 import com.tabletaide.ide.data.LlmProvider
+import com.tabletaide.ide.data.ProviderModelParsers
 import com.tabletaide.ide.data.LlmProviderStore
 import com.tabletaide.ide.data.LlmSelectionState
 import com.tabletaide.ide.data.ModelPickerUiState
@@ -50,7 +52,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import javax.inject.Inject
 
 @HiltViewModel
@@ -105,6 +111,8 @@ class AgentViewModel @Inject constructor(
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
+    private var modelLoadJob: Job? = null
+    private var agentJob: Job? = null
     private var pendingToolApproval: CompletableDeferred<Boolean>? = null
     private val sessionId = UUID.randomUUID().toString()
     private var sessionStarted = false
@@ -128,34 +136,29 @@ class AgentViewModel @Inject constructor(
     }
 
     fun loadModelCatalog(force: Boolean = false, preferredProvider: LlmProvider? = null) {
-        if (_modelPickerState.value.loading) return
-        if (_modelPickerState.value.loaded && !force) return
-        viewModelScope.launch {
+        if (!force && (_modelPickerState.value.loading || _modelPickerState.value.loaded)) return
+        modelLoadJob?.cancel()
+        modelLoadJob = viewModelScope.launch {
             val creds = _credentials.value
             _modelPickerState.value = ModelPickerUiState(
                 loading = true,
-                sections = ModelCatalogBuilder.initialSections(creds, loading = true),
+                sections = ModelCatalogBuilder.initialSections(creds),
                 loaded = false,
             )
-            val sections = LlmProvider.entries.associateWith { provider ->
-                when {
-                    !creds.hasKey(provider) -> ProviderModelSection(
+            val sections = LlmProvider.entries.map { provider ->
+                async {
+                    val hasKey = creds.hasKey(provider)
+                    provider to ModelCatalogBuilder.sectionAfterFetch(
                         provider = provider,
-                        status = ProviderModelStatus.NoKey,
-                    )
-                    provider == LlmProvider.GEMINI || provider == LlmProvider.OPENROUTER -> {
-                        ModelCatalogBuilder.sectionAfterFetch(
-                            provider = provider,
-                            hasKey = true,
-                            fetchResult = modelFetchService.fetchForProvider(provider),
-                        )
-                    }
-                    else -> ProviderModelSection(
-                        provider = provider,
-                        status = ProviderModelStatus.NotListed,
+                        hasKey = hasKey,
+                        fetchResult = if (hasKey) {
+                            modelFetchService.fetchForProvider(provider)
+                        } else {
+                            Result.success(emptyList())
+                        },
                     )
                 }
-            }
+            }.awaitAll().toMap()
             _modelPickerState.value = ModelPickerUiState(
                 loading = false,
                 sections = sections,
@@ -194,6 +197,7 @@ class AgentViewModel @Inject constructor(
         val providerModels = _modelPickerState.value.models.filter { it.provider == current.provider }
         if (providerModels.isEmpty()) return
         val preferredId = when (current.provider) {
+            LlmProvider.ANTHROPIC -> ProviderModelParsers.preferredAnthropicId(providerModels)
             LlmProvider.GEMINI -> GeminiModelParser.preferredDefaultModelId(providerModels)
             LlmProvider.OPENROUTER -> providerModels.firstOrNull { it.supportsTools }?.id
                 ?: providerModels.firstOrNull()?.id
@@ -241,12 +245,16 @@ class AgentViewModel @Inject constructor(
         _error.value = null
     }
 
-    fun setApiKey(provider: LlmProvider, apiKey: String) {
-        providerStore.setApiKey(provider, apiKey)
+    /** Saves only the keys that changed, then refreshes the model lists once. */
+    fun setApiKeys(keys: Map<LlmProvider, String>) {
+        val before = _credentials.value
+        val changed = keys.filter { (provider, key) -> before.storedKey(provider) != key.trim() }
+        if (changed.isEmpty()) return
+        changed.forEach { (provider, key) -> providerStore.setApiKey(provider, key) }
         _credentials.value = providerStore.getCredentialState()
         _error.value = null
-        _modelPickerState.value = ModelPickerUiState()
-        val preferred = provider.takeIf { apiKey.isNotBlank() }
+        // Adding a single key is a clear signal to use it; bulk edits keep the current provider.
+        val preferred = changed.entries.singleOrNull()?.takeIf { it.value.isNotBlank() }?.key
         loadModelCatalog(force = true, preferredProvider = preferred)
     }
 
@@ -273,7 +281,7 @@ class AgentViewModel @Inject constructor(
             return
         }
         if (!_credentials.value.hasKey(_provider.value)) {
-            _error.value = "API key required. Tap the key icon in AI Architect to add one."
+            _error.value = "API key required. Tap the key icon in the agent panel to add one."
             return
         }
         if (!_selection.value.hasModel) {
@@ -289,7 +297,7 @@ class AgentViewModel @Inject constructor(
         if (draft.isEmpty()) return
         if (_busy.value || _enhancingPrompt.value) return
         if (!_credentials.value.hasKey(_provider.value)) {
-            _error.value = "API key required. Tap the key icon in AI Architect to add one."
+            _error.value = "API key required. Tap the key icon in the agent panel to add one."
             return
         }
         if (!_selection.value.hasModel) {
@@ -326,29 +334,40 @@ class AgentViewModel @Inject constructor(
             return
         }
         if (!_credentials.value.hasKey(_provider.value)) {
-            _error.value = "API key required. Tap the key icon in AI Architect to add one."
+            _error.value = "API key required. Tap the key icon in the agent panel to add one."
             return
         }
         if (!_selection.value.hasModel) {
             _error.value = "No model selected. Open the model picker and choose a model."
             return
         }
-        viewModelScope.launch {
+        _busy.value = true
+        agentJob = viewModelScope.launch {
             try {
-                _busy.value = true
                 _error.value = null
                 appendUserLine(trimmed)
                 ensureTelemetrySessionStarted()
-                val userContent = JSONArray().put(
-                    JSONObject().put("type", "text").put("text", trimmed),
-                )
+                // Editor state goes in the message, not the system prompt: a changing system prompt
+                // defeats prompt caching and invalidates earlier reasoning blocks.
+                val userContent = JSONArray()
+                val context = systemPromptAppendix.trim()
+                if (context.isNotEmpty()) {
+                    userContent.put(
+                        JSONObject().put("type", "text")
+                            .put("text", "<editor_context>\n$context\n</editor_context>"),
+                    )
+                }
+                userContent.put(JSONObject().put("type", "text").put("text", trimmed))
                 apiHistory.put(
                     JSONObject().put("role", "user").put("content", userContent),
                 )
                 runAgentRounds(
                     userText = trimmed,
-                    systemPromptAppendix = systemPromptAppendix.trim(),
+                    editorContext = context,
                 )
+            } catch (e: CancellationException) {
+                finalizeStreamingAssistant(null)
+                throw e
             } catch (e: Exception) {
                 _error.value = e.message ?: "Unexpected agent failure."
                 recordTelemetry(
@@ -361,6 +380,11 @@ class AgentViewModel @Inject constructor(
                 _busy.value = false
             }
         }
+    }
+
+    /** Aborts the current reply or tool. History stays valid, so the chat can continue. */
+    fun stopAgent() {
+        agentJob?.cancel()
     }
 
     fun clearConversation() {
@@ -384,14 +408,8 @@ class AgentViewModel @Inject constructor(
         _agentToolApprovalState.value = AgentToolApprovalState()
     }
 
-    private suspend fun runAgentRounds(userText: String, systemPromptAppendix: String = "") {
-        val systemPrompt = buildString {
-            append(IdeConstants.SYSTEM_PROMPT)
-            if (systemPromptAppendix.isNotEmpty()) {
-                append("\n\n")
-                append(systemPromptAppendix)
-            }
-        }
+    private suspend fun runAgentRounds(userText: String, editorContext: String) {
+        val systemPrompt = IdeConstants.SYSTEM_PROMPT
         val turnId = UUID.randomUUID().toString()
         recordTelemetry(
             type = TelemetryEventType.TURN_STARTED,
@@ -401,14 +419,14 @@ class AgentViewModel @Inject constructor(
                 .put("userTextHash", AgentTelemetryCodec.sha256(userText))
                 .put("userTextChars", userText.length),
         )
-        val contextTokens = AgentTelemetryCodec.estimateTokens(systemPromptAppendix)
+        val contextTokens = AgentTelemetryCodec.estimateTokens(editorContext)
         recordTelemetry(
             type = TelemetryEventType.CONTEXT_BUILT,
             turnId = turnId,
             payload = JSONObject()
                 .put("systemPromptTokens", AgentTelemetryCodec.estimateTokens(IdeConstants.SYSTEM_PROMPT))
                 .put("appendixTokens", contextTokens)
-                .put("appendixChars", systemPromptAppendix.length)
+                .put("appendixChars", editorContext.length)
                 .put("source", "workspace_context_builder"),
         )
         val promptTokens = AgentTelemetryCodec.estimateTokens(systemPrompt) +
@@ -428,6 +446,8 @@ class AgentViewModel @Inject constructor(
             round++
             startAssistantSlot()
             val textBuf = StringBuilder()
+            val reply = AssistantReplyBuilder()
+            var truncated = false
             val toolCalls = mutableListOf<ToolCall>()
             var streamError: String? = null
             var firstTokenMs: Long? = null
@@ -453,12 +473,23 @@ class AgentViewModel @Inject constructor(
                                 firstTokenMs = System.currentTimeMillis() - modelStartedAt
                             }
                             textBuf.append(ev.text)
+                            reply.text(ev.text)
                             updateStreamingAssistant(textBuf.toString())
                         }
-                        is StreamEvent.ToolUseComplete -> toolCalls.add(
-                            ToolCall(id = ev.id, name = ev.name, input = ev.input),
-                        )
-                        is StreamEvent.Failure -> streamError = ev.message
+                        is StreamEvent.ToolUseComplete -> {
+                            toolCalls.add(
+                                ToolCall(
+                                    id = ev.id,
+                                    name = ev.name,
+                                    input = ev.input,
+                                    inputError = ev.inputError,
+                                ),
+                            )
+                            reply.toolUse(ev)
+                        }
+                        is StreamEvent.ReasoningBlock -> reply.block(ev.block)
+                        is StreamEvent.Truncated -> truncated = true
+                        is StreamEvent.Failure -> if (streamError == null) streamError = ev.message
                         is StreamEvent.Finished -> Unit
                     }
                 }
@@ -469,7 +500,7 @@ class AgentViewModel @Inject constructor(
 
             if (streamError != null) {
                 _error.value = "${activeProvider.displayName} · $model: $streamError"
-                finalizeStreamingAssistant(textBuf.toString().ifEmpty { "(error)" })
+                finalizeStreamingAssistant(textBuf.toString())
                 recordTelemetry(
                     type = TelemetryEventType.ERROR_RECORDED,
                     turnId = turnId,
@@ -515,7 +546,10 @@ class AgentViewModel @Inject constructor(
                     .put("stopReason", if (toolCalls.isEmpty()) "end_turn" else "tool_use")
                     .put("tokenSource", "rough_char_estimator_v1"),
             )
-            pushAssistantToApi(textBuf.toString(), toolCalls)
+            if (truncated) {
+                _error.value = "The reply hit the output limit and was cut off. Ask the agent to continue."
+            }
+            reply.build()?.let { apiHistory.put(it) }
 
             if (toolCalls.isEmpty()) {
                 recordTurnCost(turnId, promptTokens, completionTokensForTurn)
@@ -524,215 +558,226 @@ class AgentViewModel @Inject constructor(
 
             val toolResults = JSONArray()
             val assistantExplanation = textBuf.toString().trim()
-            for (call in toolCalls) {
-                val toolSpanId = call.id.ifBlank { UUID.randomUUID().toString() }
-                val provider = _provider.value
-                val startedAtMillis = System.currentTimeMillis()
-                recordTelemetry(
-                    type = TelemetryEventType.TOOL_REQUESTED,
-                    turnId = turnId,
-                    spanId = toolSpanId,
-                    parentSpanId = modelSpanId,
-                    payload = JSONObject()
-                        .put("toolName", call.name)
-                        .put("target", toolTargetSummary(call.name, call.input))
-                        .put("inputHash", AgentTelemetryCodec.sha256(call.input.toString()))
-                        .put("inputChars", call.input.toString().length),
-                )
-                val pathRaw = call.input.optString("path").trim().trim('/')
-                val captureMutation =
-                    pathRaw.isNotBlank() &&
-                    (call.name == "write_file" || call.name == "edit_file")
-                val beforeSnap = if (captureMutation) {
-                    workspace.readText(pathRaw).getOrNull() ?: ""
-                } else {
-                    ""
-                }
-                val commandPreview: CommandPreview? = if (call.name == "run_command") {
-                    val cmd = call.input.optString("command").trim()
-                    if (cmd.isNotEmpty()) CommandRiskClassifier.classify(cmd) else null
-                } else null
-                val riskClass = riskClassForTool(call.name)
-                val policyMode = _trustPolicyState.value.modeFor(riskClass)
-                val approvalOutcome = when (policyMode) {
-                    AgentToolPolicyMode.AUTO -> ToolApprovalOutcome.AUTO
-                    AgentToolPolicyMode.DENY -> ToolApprovalOutcome.BLOCKED
-                    AgentToolPolicyMode.ASK -> {
-                        val approvalStartedAt = System.currentTimeMillis()
-                        recordTelemetry(
-                            type = TelemetryEventType.APPROVAL_REQUESTED,
-                            turnId = turnId,
-                            spanId = toolSpanId,
-                            payload = JSONObject()
-                                .put("toolName", call.name)
-                                .put("riskClass", riskClass.displayName)
-                                .put("policyMode", policyMode.displayName)
-                                .put("target", toolTargetSummary(call.name, call.input)),
-                        )
-                        val approved = requestToolApproval(
-                            call = call,
-                            riskClass = riskClass,
-                            policyMode = policyMode,
-                            assistantExplanation = assistantExplanation,
-                            commandPreview = commandPreview,
-                        )
-                        recordTelemetry(
-                            type = TelemetryEventType.APPROVAL_DECIDED,
-                            turnId = turnId,
-                            spanId = toolSpanId,
-                            payload = JSONObject()
-                                .put("toolName", call.name)
-                                .put("decision", if (approved) "approved" else "denied")
-                                .put("waitMs", System.currentTimeMillis() - approvalStartedAt),
-                        )
-                        if (approved) ToolApprovalOutcome.APPROVED else ToolApprovalOutcome.DENIED
+            try {
+                for (call in toolCalls) {
+                    val refusal = when {
+                        call.inputError != null -> call.inputError
+                        truncated -> "The response was cut off before this call finished. Send it again in smaller pieces."
+                        else -> null
                     }
-                }
-                val willExecute = approvalOutcome == ToolApprovalOutcome.AUTO ||
-                    approvalOutcome == ToolApprovalOutcome.APPROVED
-                val captureCommandSnapshot = call.name == "run_command" && willExecute
-                val preCommandSnapshot: WorkspaceSnapshot? = if (captureCommandSnapshot) {
-                    snapshotStore.snapshot().also {
-                        recordTelemetry(
-                            type = TelemetryEventType.CHECKPOINT_CREATED,
-                            turnId = turnId,
-                            spanId = toolSpanId,
-                            payload = JSONObject()
-                                .put("toolName", call.name)
-                                .put("snapshotFiles", it.files.size)
-                                .put("reason", "before_run_command"),
-                        )
+                    if (refusal != null) {
+                        toolResults.put(toolResult(call, "Error: $refusal"))
+                        continue
                     }
-                } else null
-
-                recordTelemetry(
-                    type = TelemetryEventType.TOOL_STARTED,
-                    turnId = turnId,
-                    spanId = toolSpanId,
-                    payload = JSONObject()
-                        .put("toolName", call.name)
-                        .put("willExecute", willExecute)
-                        .put("approvalOutcome", approvalOutcome.displayName),
-                )
-                val resultText = when (approvalOutcome) {
-                    ToolApprovalOutcome.AUTO,
-                    ToolApprovalOutcome.APPROVED -> toolRouter.dispatch(call.name, call.input)
-                    ToolApprovalOutcome.DENIED ->
-                        "Error: ${call.name} denied by user"
-                    ToolApprovalOutcome.BLOCKED ->
-                        "Error: ${call.name} blocked by trust policy (${policyMode.displayName})"
-                }
-                val mutation = if (captureMutation &&
-                    pathRaw.isNotBlank() &&
-                    !resultText.startsWith("Error:")
-                ) {
-                    val afterSnap = workspace.readText(pathRaw).getOrNull() ?: ""
-                    ToolMutationAction(
-                        path = pathRaw,
-                        beforeSnapshot = beforeSnap,
-                        afterSnapshot = afterSnap,
-                    )
-                } else {
-                    null
-                }
-                val commandMutation: CommandMutationAction? = if (captureCommandSnapshot &&
-                    preCommandSnapshot != null &&
-                    !resultText.startsWith("Error:")
-                ) {
-                    val post = snapshotStore.snapshot()
-                    val diff = snapshotStore.diff(preCommandSnapshot, post)
-                    if (diff.isEmpty) {
-                        null
-                    } else {
-                        CommandMutationAction(
-                            command = call.input.optString("command").trim(),
-                            pre = preCommandSnapshot,
-                            post = post,
-                            diff = diff,
-                        )
-                    }
-                } else null
-                val durationMs = System.currentTimeMillis() - startedAtMillis
-                val status = if (resultText.startsWith("Error:")) "FAILED" else "OK"
-                recordTelemetry(
-                    type = TelemetryEventType.TOOL_COMPLETED,
-                    turnId = turnId,
-                    spanId = toolSpanId,
-                    payload = JSONObject()
-                        .put("toolName", call.name)
-                        .put("target", toolTargetSummary(call.name, call.input))
-                        .put("status", status)
-                        .put("durationMs", durationMs)
-                        .put("resultHash", AgentTelemetryCodec.sha256(resultText))
-                        .put("resultChars", resultText.length)
-                        .put("riskClass", riskClass.displayName)
-                        .put("policyMode", policyMode.displayName)
-                        .put("approvalOutcome", approvalOutcome.displayName),
-                )
-                if (mutation != null || commandMutation != null) {
+                    val toolSpanId = call.id.ifBlank { UUID.randomUUID().toString() }
+                    val provider = _provider.value
+                    val startedAtMillis = System.currentTimeMillis()
                     recordTelemetry(
-                        type = TelemetryEventType.MUTATION_APPLIED,
+                        type = TelemetryEventType.TOOL_REQUESTED,
+                        turnId = turnId,
+                        spanId = toolSpanId,
+                        parentSpanId = modelSpanId,
+                        payload = JSONObject()
+                            .put("toolName", call.name)
+                            .put("target", toolTargetSummary(call.name, call.input))
+                            .put("inputHash", AgentTelemetryCodec.sha256(call.input.toString()))
+                            .put("inputChars", call.input.toString().length),
+                    )
+                    val pathRaw = call.input.optString("path").trim().trim('/')
+                    val captureMutation =
+                        pathRaw.isNotBlank() &&
+                        (call.name == "write_file" || call.name == "edit_file")
+                    val beforeSnap = if (captureMutation) {
+                        workspace.readText(pathRaw).getOrNull() ?: ""
+                    } else {
+                        ""
+                    }
+                    val commandPreview: CommandPreview? = if (call.name == "run_command") {
+                        val cmd = call.input.optString("command").trim()
+                        if (cmd.isNotEmpty()) CommandRiskClassifier.classify(cmd) else null
+                    } else null
+                    val riskClass = riskClassForTool(call.name)
+                    val policyMode = _trustPolicyState.value.modeFor(riskClass)
+                    val approvalOutcome = when (policyMode) {
+                        AgentToolPolicyMode.AUTO -> ToolApprovalOutcome.AUTO
+                        AgentToolPolicyMode.DENY -> ToolApprovalOutcome.BLOCKED
+                        AgentToolPolicyMode.ASK -> {
+                            val approvalStartedAt = System.currentTimeMillis()
+                            recordTelemetry(
+                                type = TelemetryEventType.APPROVAL_REQUESTED,
+                                turnId = turnId,
+                                spanId = toolSpanId,
+                                payload = JSONObject()
+                                    .put("toolName", call.name)
+                                    .put("riskClass", riskClass.displayName)
+                                    .put("policyMode", policyMode.displayName)
+                                    .put("target", toolTargetSummary(call.name, call.input)),
+                            )
+                            val approved = requestToolApproval(
+                                call = call,
+                                riskClass = riskClass,
+                                policyMode = policyMode,
+                                assistantExplanation = assistantExplanation,
+                                commandPreview = commandPreview,
+                            )
+                            recordTelemetry(
+                                type = TelemetryEventType.APPROVAL_DECIDED,
+                                turnId = turnId,
+                                spanId = toolSpanId,
+                                payload = JSONObject()
+                                    .put("toolName", call.name)
+                                    .put("decision", if (approved) "approved" else "denied")
+                                    .put("waitMs", System.currentTimeMillis() - approvalStartedAt),
+                            )
+                            if (approved) ToolApprovalOutcome.APPROVED else ToolApprovalOutcome.DENIED
+                        }
+                    }
+                    val willExecute = approvalOutcome == ToolApprovalOutcome.AUTO ||
+                        approvalOutcome == ToolApprovalOutcome.APPROVED
+                    val captureCommandSnapshot = call.name == "run_command" && willExecute
+                    val preCommandSnapshot: WorkspaceSnapshot? = if (captureCommandSnapshot) {
+                        snapshotStore.snapshot().also {
+                            recordTelemetry(
+                                type = TelemetryEventType.CHECKPOINT_CREATED,
+                                turnId = turnId,
+                                spanId = toolSpanId,
+                                payload = JSONObject()
+                                    .put("toolName", call.name)
+                                    .put("snapshotFiles", it.files.size)
+                                    .put("reason", "before_run_command"),
+                            )
+                        }
+                    } else null
+
+                    recordTelemetry(
+                        type = TelemetryEventType.TOOL_STARTED,
                         turnId = turnId,
                         spanId = toolSpanId,
                         payload = JSONObject()
                             .put("toolName", call.name)
-                            .put("filePath", mutation?.path.orEmpty())
-                            .put("commandDiff", commandMutation?.diff?.summary().orEmpty())
-                            .put("checkpointed", preCommandSnapshot != null),
+                            .put("willExecute", willExecute)
+                            .put("approvalOutcome", approvalOutcome.displayName),
                     )
-                }
-                appendToolLine(
-                    name = call.name,
-                    input = call.input,
-                    resultText = resultText,
-                    mutation = mutation,
-                    commandMutation = commandMutation,
-                    receipt = ToolReceipt(
-                        providerName = provider.displayName,
-                        toolName = call.name,
-                        target = toolTargetSummary(call.name, call.input),
-                        status = status,
-                        riskClass = riskClass.displayName,
-                        policyMode = policyMode.displayName,
-                        approvalOutcome = approvalOutcome.displayName,
-                        startedAt = receiptTimeFormat.format(Date(startedAtMillis)),
-                        durationMs = durationMs,
-                    ),
-                )
-                val mutSummary = buildString {
-                    mutation?.let { append("file:${it.path}") }
-                    commandMutation?.let {
-                        if (isNotEmpty()) append("; ")
-                        append("cmd:${it.diff.summary()}")
+                    val resultText = when (approvalOutcome) {
+                        ToolApprovalOutcome.AUTO,
+                        ToolApprovalOutcome.APPROVED -> toolRouter.dispatch(call.name, call.input)
+                        ToolApprovalOutcome.DENIED ->
+                            "Error: ${call.name} denied by user"
+                        ToolApprovalOutcome.BLOCKED ->
+                            "Error: ${call.name} blocked by trust policy (${policyMode.displayName})"
                     }
-                }.ifEmpty { "none" }
-                auditStore.append(
-                    AuditEntry(
-                        id = call.id,
-                        timestamp = auditStore.formatTimestamp(startedAtMillis),
-                        epochMs = startedAtMillis,
-                        provider = provider.displayName,
-                        toolName = call.name,
-                        target = toolTargetSummary(call.name, call.input),
-                        status = status,
-                        riskClass = riskClass.displayName,
-                        policyMode = policyMode.displayName,
-                        approvalOutcome = approvalOutcome.displayName,
-                        durationMs = durationMs,
-                        mutationSummary = mutSummary,
-                    ),
-                )
-                toolResults.put(
-                    JSONObject()
-                        .put("type", "tool_result")
-                        .put("tool_use_id", call.id)
-                        .put("tool_name", call.name)
-                        .put("content", resultText),
+                    val mutation = if (captureMutation &&
+                        pathRaw.isNotBlank() &&
+                        !resultText.startsWith("Error:")
+                    ) {
+                        val afterSnap = workspace.readText(pathRaw).getOrNull() ?: ""
+                        ToolMutationAction(
+                            path = pathRaw,
+                            beforeSnapshot = beforeSnap,
+                            afterSnapshot = afterSnap,
+                        )
+                    } else {
+                        null
+                    }
+                    val commandMutation: CommandMutationAction? = if (captureCommandSnapshot &&
+                        preCommandSnapshot != null &&
+                        !resultText.startsWith("Error:")
+                    ) {
+                        val post = snapshotStore.snapshot()
+                        val diff = snapshotStore.diff(preCommandSnapshot, post)
+                        if (diff.isEmpty) {
+                            null
+                        } else {
+                            CommandMutationAction(
+                                command = call.input.optString("command").trim(),
+                                pre = preCommandSnapshot,
+                                post = post,
+                                diff = diff,
+                            )
+                        }
+                    } else null
+                    val durationMs = System.currentTimeMillis() - startedAtMillis
+                    val status = if (resultText.startsWith("Error:")) "FAILED" else "OK"
+                    recordTelemetry(
+                        type = TelemetryEventType.TOOL_COMPLETED,
+                        turnId = turnId,
+                        spanId = toolSpanId,
+                        payload = JSONObject()
+                            .put("toolName", call.name)
+                            .put("target", toolTargetSummary(call.name, call.input))
+                            .put("status", status)
+                            .put("durationMs", durationMs)
+                            .put("resultHash", AgentTelemetryCodec.sha256(resultText))
+                            .put("resultChars", resultText.length)
+                            .put("riskClass", riskClass.displayName)
+                            .put("policyMode", policyMode.displayName)
+                            .put("approvalOutcome", approvalOutcome.displayName),
+                    )
+                    if (mutation != null || commandMutation != null) {
+                        recordTelemetry(
+                            type = TelemetryEventType.MUTATION_APPLIED,
+                            turnId = turnId,
+                            spanId = toolSpanId,
+                            payload = JSONObject()
+                                .put("toolName", call.name)
+                                .put("filePath", mutation?.path.orEmpty())
+                                .put("commandDiff", commandMutation?.diff?.summary().orEmpty())
+                                .put("checkpointed", preCommandSnapshot != null),
+                        )
+                    }
+                    appendToolLine(
+                        name = call.name,
+                        input = call.input,
+                        resultText = resultText,
+                        mutation = mutation,
+                        commandMutation = commandMutation,
+                        receipt = ToolReceipt(
+                            providerName = provider.displayName,
+                            toolName = call.name,
+                            target = toolTargetSummary(call.name, call.input),
+                            status = status,
+                            riskClass = riskClass.displayName,
+                            policyMode = policyMode.displayName,
+                            approvalOutcome = approvalOutcome.displayName,
+                            startedAt = receiptTimeFormat.format(Date(startedAtMillis)),
+                            durationMs = durationMs,
+                        ),
+                    )
+                    val mutSummary = buildString {
+                        mutation?.let { append("file:${it.path}") }
+                        commandMutation?.let {
+                            if (isNotEmpty()) append("; ")
+                            append("cmd:${it.diff.summary()}")
+                        }
+                    }.ifEmpty { "none" }
+                    auditStore.append(
+                        AuditEntry(
+                            id = call.id,
+                            timestamp = auditStore.formatTimestamp(startedAtMillis),
+                            epochMs = startedAtMillis,
+                            provider = provider.displayName,
+                            toolName = call.name,
+                            target = toolTargetSummary(call.name, call.input),
+                            status = status,
+                            riskClass = riskClass.displayName,
+                            policyMode = policyMode.displayName,
+                            approvalOutcome = approvalOutcome.displayName,
+                            durationMs = durationMs,
+                            mutationSummary = mutSummary,
+                        ),
+                    )
+                    toolResults.put(toolResult(call, resultText))
+                }
+            } finally {
+                // Every tool_use must be answered or the provider rejects all later requests, so
+                // record results even when the user stops the agent halfway through.
+                for (index in toolResults.length() until toolCalls.size) {
+                    toolResults.put(toolResult(toolCalls[index], "Error: stopped by the user; it may have partly run"))
+                }
+                apiHistory.put(
+                    JSONObject().put("role", "user").put("content", toolResults),
                 )
             }
-            apiHistory.put(
-                JSONObject().put("role", "user").put("content", toolResults),
-            )
         }
         _error.value = "Stopped: max tool rounds (${IdeConstants.MAX_TOOL_ROUNDS})"
         recordTelemetry(
@@ -744,6 +789,13 @@ class AgentViewModel @Inject constructor(
         )
         recordTurnCost(turnId, promptTokens, completionTokensForTurn)
     }
+
+    private fun toolResult(call: ToolCall, text: String): JSONObject = JSONObject()
+        .put("type", "tool_result")
+        .put("tool_use_id", call.id)
+        .put("tool_name", call.name)
+        .put("content", text.ifEmpty { "(empty)" })
+        .apply { if (text.startsWith("Error:")) put("is_error", true) }
 
     private fun appendUserLine(text: String) {
         _lines.update {
@@ -767,13 +819,15 @@ class AgentViewModel @Inject constructor(
         }
     }
 
-    private fun finalizeStreamingAssistant(final: String) {
+    /** Null keeps whatever streamed so far. Rounds that only called tools leave no empty bubble. */
+    private fun finalizeStreamingAssistant(final: String?) {
         _lines.update { list ->
-            val last = list.lastOrNull()
-            if (last is ChatLine.AssistantStreaming) {
-                list.dropLast(1) + ChatLine.AssistantDone(last.id, final)
+            val last = list.lastOrNull() as? ChatLine.AssistantStreaming ?: return@update list
+            val text = final ?: last.text
+            if (text.isBlank()) {
+                list.dropLast(1)
             } else {
-                list
+                list.dropLast(1) + ChatLine.AssistantDone(last.id, text)
             }
         }
     }
@@ -1055,7 +1109,7 @@ class AgentViewModel @Inject constructor(
             workspacePath = workspace.rootTreeUriOrNull()?.toString().orEmpty(),
             inputJson = formatJson(call.input),
             assistantExplanation = assistantExplanation
-                .ifBlank { "The assistant did not include a rationale before requesting this action." }
+                .ifBlank { "The agent gave no reason." }
                 .take(APPROVAL_EXPLANATION_MAX_CHARS),
             policyMode = policyMode,
             commandPreview = commandPreview,
@@ -1150,25 +1204,12 @@ class AgentViewModel @Inject constructor(
         _telemetrySummary.value = telemetryStore.summary()
     }
 
-    private fun pushAssistantToApi(text: String, tools: List<ToolCall>) {
-        val content = JSONArray()
-        if (text.isNotBlank()) {
-            content.put(JSONObject().put("type", "text").put("text", text))
-        }
-        for (t in tools) {
-            content.put(
-                JSONObject()
-                    .put("type", "tool_use")
-                    .put("id", t.id)
-                    .put("name", t.name)
-                    .put("input", t.input),
-            )
-        }
-        if (content.length() == 0) return
-        apiHistory.put(JSONObject().put("role", "assistant").put("content", content))
-    }
-
-    private data class ToolCall(val id: String, val name: String, val input: JSONObject)
+    private data class ToolCall(
+        val id: String,
+        val name: String,
+        val input: JSONObject,
+        val inputError: String? = null,
+    )
 
     private enum class ToolApprovalOutcome(val displayName: String) {
         AUTO("Auto"),

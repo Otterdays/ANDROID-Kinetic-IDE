@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -67,7 +68,7 @@ fun IdeCommandPalette(
             commands.filter { cmd ->
                 val hay =
                     (cmd.title + " " + cmd.subtitle + " " + cmd.keywords.joinToString(" ")).lowercase()
-                q.all { ch -> hay.contains(ch) }
+                q.split(' ').all { word -> word in hay }
             }
         }
     }
@@ -78,8 +79,9 @@ fun IdeCommandPalette(
     ) {
         Surface(
             modifier = modifier
-                .fillMaxWidth(0.55f)
-                .padding(24.dp),
+                .padding(24.dp)
+                .widthIn(max = 640.dp)
+                .fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
             tonalElevation = 6.dp,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -144,7 +146,7 @@ fun IdeCommandPalette(
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Shortcuts: Ctrl+P palette · Ctrl+S save · Ctrl+Shift+S save all · Ctrl+W close tab",
+                    "Ctrl+P commands · Ctrl+S save · Ctrl+F find · Ctrl+Shift+F search files · Ctrl+G line · Ctrl+Z undo · Ctrl+W close tab",
                     fontSize = 10.sp,
                     color = KineticColors.onSurfaceVariant,
                 )

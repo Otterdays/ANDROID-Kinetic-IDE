@@ -42,7 +42,7 @@ class WorkspaceRepository @Inject constructor(
 
     fun childTreeUri(parentTreeUri: Uri, childName: String): Uri? {
         val parent = DocumentFile.fromTreeUri(appContext, parentTreeUri) ?: return null
-        val child = parent.findFile(childName)?.takeIf { it.isDirectory } ?: return null
+        val child = parent.findChild(childName)?.takeIf { it.isDirectory } ?: return null
         return buildTreeUri(child)
     }
 
@@ -66,7 +66,7 @@ class WorkspaceRepository @Inject constructor(
                         IllegalStateException("Selected location is not a folder"),
                     )
                 }
-                if (parent.findFile(safeProjectName) != null) {
+                if (parent.findChild(safeProjectName) != null) {
                     return@withContext Result.failure(
                         IllegalStateException("Project already exists: $safeProjectName"),
                     )
@@ -105,7 +105,11 @@ class WorkspaceRepository @Inject constructor(
         }
     }
 
-    suspend fun writeText(relativePath: String, content: String): Result<Unit> = mutex.withLock {
+    suspend fun writeText(
+        relativePath: String,
+        content: String,
+        fromEditor: Boolean = false,
+    ): Result<Unit> = mutex.withLock {
         withContext(Dispatchers.IO) {
             try {
                 val parentPath = relativePath.substringBeforeLast('/', "")
@@ -116,11 +120,11 @@ class WorkspaceRepository @Inject constructor(
                     resolveOrCreateDirectory(parentPath)
                         ?: return@withContext Result.failure(IllegalArgumentException("Cannot create parent: $parentPath"))
                 }
-                val existing = parent.findFile(name)
+                val existing = parent.findChild(name)
                 val target = if (existing != null && existing.isFile) {
                     existing
                 } else {
-                    parent.createFile("text/plain", name)
+                    parent.createFile(NEW_FILE_MIME, name)
                         ?: return@withContext Result.failure(IllegalStateException("Cannot create file: $relativePath"))
                 }
                 appContext.contentResolver.openOutputStream(target.uri, "wt")?.use { out ->
@@ -128,7 +132,7 @@ class WorkspaceRepository @Inject constructor(
                         writer.write(content)
                     }
                 } ?: return@withContext Result.failure(IllegalStateException("Cannot write: $relativePath"))
-                mutationBus.notifyFileWritten(relativePath)
+                mutationBus.notify(WorkspaceChange.Written(relativePath, fromEditor))
                 Result.success(Unit)
             } catch (e: Exception) {
                 Result.failure(e)
@@ -145,13 +149,13 @@ class WorkspaceRepository @Inject constructor(
                     )
                     val parent = resolveDirectory(parentDirRelativePath.trim('/'))
                         ?: return@withContext Result.failure(IllegalStateException("Cannot resolve parent folder"))
-                    if (parent.findFile(safe) != null) {
+                    if (parent.findChild(safe) != null) {
                         return@withContext Result.failure(IllegalStateException("Already exists: $safe"))
                     }
-                    parent.createFile("text/plain", safe)
+                    parent.createFile(NEW_FILE_MIME, safe)
                         ?: return@withContext Result.failure(IllegalStateException("Cannot create: $safe"))
                     val rel = joinRelative(parentDirRelativePath.trim('/'), safe)
-                    mutationBus.notifyFileWritten(rel)
+                    mutationBus.notify(WorkspaceChange.Written(rel))
                     Result.success(rel)
                 } catch (e: Exception) {
                     Result.failure(e)
@@ -172,13 +176,16 @@ class WorkspaceRepository @Inject constructor(
                     val leaf = if (lastSlash < 0) trimmed else trimmed.substring(lastSlash + 1)
                     val parentDir = resolveOrCreateDirectory(parentPath)
                         ?: return@withContext Result.failure(IllegalStateException("Cannot create parent"))
-                    val existing = parentDir.findFile(leaf)
+                    val existing = parentDir.findChild(leaf)
                     return@withContext when {
                         existing != null && existing.isDirectory -> Result.success(trimmed)
                         existing != null -> Result.failure(
                             IllegalStateException("Name already used by a file"),
                         )
-                        parentDir.createDirectory(leaf) != null -> Result.success(trimmed)
+                        parentDir.createDirectory(leaf) != null -> {
+                            mutationBus.notify(WorkspaceChange.Written(trimmed))
+                            Result.success(trimmed)
+                        }
                         else -> Result.failure(IllegalStateException("Cannot create folder"))
                     }
                 } catch (e: Exception) {
@@ -199,14 +206,14 @@ class WorkspaceRepository @Inject constructor(
                     val parentSeg = parentSegmentOf(relativePath)
                     val parentDoc = resolveDirectory(parentSeg)
                         ?: return@withContext Result.failure(IllegalStateException("Cannot resolve parent"))
-                    if (parentDoc.findFile(safe) != null) {
+                    if (parentDoc.findChild(safe) != null) {
                         return@withContext Result.failure(IllegalStateException("Already exists: $safe"))
                     }
                     if (!src.renameTo(safe)) {
                         return@withContext Result.failure(IllegalStateException("Rename failed"))
                     }
                     val newRel = joinRelative(parentSeg.trimEnd('/'), safe)
-                    mutationBus.notifyFileWritten(newRel)
+                    mutationBus.notify(WorkspaceChange.Renamed(relativePath.trim('/'), newRel))
                     Result.success(newRel)
                 } catch (e: Exception) {
                     Result.failure(e)
@@ -231,13 +238,13 @@ class WorkspaceRepository @Inject constructor(
                     val txt = appContext.contentResolver.openInputStream(src.uri)?.use { inp ->
                         BufferedReader(InputStreamReader(inp, Charsets.UTF_8)).readText()
                     } ?: return@withContext Result.failure(IllegalStateException("Cannot read source"))
-                    val created = parentDoc.createFile(src.type ?: "text/plain", destName)
+                    val created = parentDoc.createFile(NEW_FILE_MIME, destName)
                         ?: return@withContext Result.failure(IllegalStateException("Cannot create copy"))
                     appContext.contentResolver.openOutputStream(created.uri, "wt")?.use { out ->
                         OutputStreamWriter(out, Charsets.UTF_8).use { writer -> writer.write(txt) }
                     } ?: return@withContext Result.failure(IllegalStateException("Cannot write copy"))
                     val newRel = joinRelative(parentSeg, destName)
-                    mutationBus.notifyFileWritten(newRel)
+                    mutationBus.notify(WorkspaceChange.Written(newRel))
                     Result.success(newRel)
                 } catch (e: Exception) {
                     Result.failure(e)
@@ -256,6 +263,7 @@ class WorkspaceRepository @Inject constructor(
                     if (!deleteTree(doc)) {
                         return@withContext Result.failure(IllegalStateException("Delete failed"))
                     }
+                    mutationBus.notify(WorkspaceChange.Deleted(relativePath.trim('/')))
                     Result.success(Unit)
                 } catch (e: Exception) {
                     Result.failure(e)
@@ -275,24 +283,21 @@ class WorkspaceRepository @Inject constructor(
         }
         check(dir.isDirectory) { "Not a directory: ${trimmed.ifBlank { "/" }}" }
         val depth = if (trimmed.isEmpty()) 0 else trimmed.split('/').count { it.isNotEmpty() }
-        listChildren(dir, trimmed, depth, includeGitMetadata)
+        listChildren(dir.uri, trimmed, depth, includeGitMetadata)
     }
 
     fun listTreeRows(includeGitMetadata: Boolean = false): List<TreeRow> {
         val r = root ?: return emptyList()
         val out = mutableListOf<TreeRow>()
-        fun walk(doc: DocumentFile, prefix: String, depth: Int) {
-            val row = toTreeRow(doc, prefix, depth, includeGitMetadata) ?: return
-            out.add(row)
-            if (row.isDirectory) {
-                listChildDocuments(doc, includeGitMetadata).forEach { child ->
-                    walk(child, row.path, depth + 1)
+        fun walk(dirUri: Uri, prefix: String, depth: Int) {
+            for (row in listChildren(dirUri, prefix, depth, includeGitMetadata)) {
+                out.add(row)
+                if (row.isDirectory && row.displayName !in UNWALKED_DIRECTORIES) {
+                    walk(row.uri, row.path, depth + 1)
                 }
             }
         }
-        listChildDocuments(r, includeGitMetadata).forEach { child ->
-            walk(child, "", 0)
-        }
+        walk(r.uri, "", 0)
         return out
     }
 
@@ -302,7 +307,7 @@ class WorkspaceRepository @Inject constructor(
         var current: DocumentFile = r
         val segments = relativePath.split('/').filter { it.isNotEmpty() }
         for ((index, segment) in segments.withIndex()) {
-            val next = current.findFile(segment) ?: return null
+            val next = current.findChild(segment) ?: return null
             if (index == segments.lastIndex) return next
             if (!next.isDirectory) return null
             current = next
@@ -315,7 +320,7 @@ class WorkspaceRepository @Inject constructor(
         if (relativePath.isBlank()) return r
         var current: DocumentFile = r
         for (segment in relativePath.split('/').filter { it.isNotEmpty() }) {
-            val found = current.findFile(segment)
+            val found = current.findChild(segment)
             current = when {
                 found != null && found.isDirectory -> found
                 found != null && found.isFile -> return null
@@ -340,40 +345,58 @@ class WorkspaceRepository @Inject constructor(
     }
 
     private fun listChildren(
-        dir: DocumentFile,
+        dirUri: Uri,
         prefix: String,
         depth: Int,
         includeGitMetadata: Boolean,
-    ): List<TreeRow> = listChildDocuments(dir, includeGitMetadata)
-        .mapNotNull { child -> toTreeRow(child, prefix, depth, includeGitMetadata) }
+    ): List<TreeRow> = queryChildren(dirUri)
+        .filter { includeGitMetadata || it.name != ".git" }
+        .map { child ->
+            TreeRow(
+                path = if (prefix.isEmpty()) child.name else "$prefix/${child.name}",
+                uri = child.uri,
+                displayName = child.name,
+                isDirectory = child.isDirectory,
+                depth = depth,
+            )
+        }
         .sortedWith(
-            compareBy<TreeRow>({ !it.isDirectory }, { it.displayName.lowercase() }, { it.path.lowercase() }),
+            compareBy<TreeRow>({ !it.isDirectory }, { it.displayName.lowercase() }, { it.path }),
         )
 
-    private fun listChildDocuments(
-        dir: DocumentFile,
-        includeGitMetadata: Boolean,
-    ): List<DocumentFile> = dir.listFiles()
-        .filter { child -> includeGitMetadata || child.name != ".git" }
-        .sortedWith(compareBy({ !it.isDirectory }, { it.name?.lowercase().orEmpty() }, { it.uri.toString() }))
+    private data class ChildDocument(val name: String, val uri: Uri, val isDirectory: Boolean)
 
-    private fun toTreeRow(
-        doc: DocumentFile,
-        prefix: String,
-        depth: Int,
-        includeGitMetadata: Boolean,
-    ): TreeRow? {
-        val name = doc.name ?: return null
-        if (!includeGitMetadata && name == ".git") return null
-        val path = if (prefix.isEmpty()) name else "$prefix/$name"
-        return TreeRow(
-            path = path,
-            uri = doc.uri,
-            displayName = name,
-            isDirectory = doc.isDirectory,
-            depth = depth,
+    /**
+     * Reads a folder with one provider query. DocumentFile issues a separate cross-process query for
+     * every child's name and type, which made listing and path lookups crawl on real projects.
+     */
+    private fun queryChildren(dirUri: Uri): List<ChildDocument> {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            dirUri,
+            DocumentsContract.getDocumentId(dirUri),
         )
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        val out = mutableListOf<ChildDocument>()
+        appContext.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val name = cursor.getString(1) ?: continue
+                out += ChildDocument(
+                    name = name,
+                    uri = DocumentsContract.buildDocumentUriUsingTree(dirUri, cursor.getString(0)),
+                    isDirectory = cursor.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR,
+                )
+            }
+        }
+        return out
     }
+
+    private fun DocumentFile.findChild(name: String): DocumentFile? =
+        queryChildren(uri).firstOrNull { it.name == name }
+            ?.let { DocumentFile.fromTreeUri(appContext, it.uri) }
 
     private fun joinRelative(parentRelativeTrimmed: String, leaf: String): String {
         val p = parentRelativeTrimmed.trim('/').trimEnd()
@@ -398,25 +421,23 @@ class WorkspaceRepository @Inject constructor(
     }
 
     private fun uniqueLeafName(dir: DocumentFile, desired: String): String {
-        if (dir.findFile(desired) == null) return desired
+        if (dir.findChild(desired) == null) return desired
         val dot = desired.lastIndexOf('.')
         val base = if (dot <= 0) desired else desired.substring(0, dot)
         val extWithDot = if (dot <= 0) "" else desired.substring(dot)
         var n = 2
         while (true) {
             val cand = "${base}_$n$extWithDot"
-            if (dir.findFile(cand) == null) return cand
+            if (dir.findChild(cand) == null) return cand
             n++
         }
     }
 
+    /** Providers delete directories recursively; fall back to children-first if one refuses. */
     private fun deleteTree(doc: DocumentFile): Boolean {
-        if (doc.isDirectory) {
-            val kids = doc.listFiles()
-            kids.forEach { child ->
-                if (!deleteTree(child)) return false
-            }
-        }
+        if (doc.delete()) return true
+        if (!doc.isDirectory) return false
+        doc.listFiles().forEach { if (!deleteTree(it)) return false }
         return doc.delete()
     }
 
@@ -429,7 +450,7 @@ class WorkspaceRepository @Inject constructor(
     private fun ensureChildDirectory(root: DocumentFile, relativePath: String): DocumentFile? {
         var current = root
         for (segment in relativePath.split('/').filter { it.isNotBlank() }) {
-            val existing = current.findFile(segment)
+            val existing = current.findChild(segment)
             current = when {
                 existing != null && existing.isDirectory -> existing
                 existing != null -> return null
@@ -453,7 +474,7 @@ class WorkspaceRepository @Inject constructor(
                 ensureChildDirectory(projectRoot, parentPath)
                     ?: throw IllegalStateException("Cannot create folder: $parentPath")
             }
-            val file = parent.findFile(leafName) ?: parent.createFile(mimeTypeFor(leafName), leafName)
+            val file = parent.findChild(leafName) ?: parent.createFile(NEW_FILE_MIME, leafName)
             ?: throw IllegalStateException("Cannot create file: $relativePath")
             appContext.contentResolver.openOutputStream(file.uri, "wt")?.use { out ->
                 OutputStreamWriter(out, Charsets.UTF_8).use { writer ->
@@ -598,13 +619,17 @@ class WorkspaceRepository @Inject constructor(
         )
     }
 
-    private fun mimeTypeFor(name: String): String = when (name.substringAfterLast('.', "")) {
-        "html" -> "text/html"
-        "css" -> "text/css"
-        "js" -> "application/javascript"
-        "json" -> "application/json"
-        "md", "txt", "kt" -> "text/plain"
-        else -> "text/plain"
+    private companion object {
+        /**
+         * The storage provider appends an extension when the MIME type disagrees with the name:
+         * creating "Main.kt" as text/plain yields "Main.kt.txt". octet-stream keeps names as given.
+         */
+        const val NEW_FILE_MIME = "application/octet-stream"
+
+        /** Shown in the tree, but never walked recursively: huge, generated, and slow over SAF. */
+        val UNWALKED_DIRECTORIES = setOf(
+            "node_modules", ".gradle", ".kotlin", ".cxx", ".idea", "build",
+        )
     }
 }
 

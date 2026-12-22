@@ -15,7 +15,7 @@ class WorkspaceExecutionResolver @Inject constructor() {
         if (treeUri == null) {
             return WorkspaceExecutionUnavailable("Open a workspace to run commands.")
         }
-        if (!Environment.isExternalStorageManager()) {
+        if (!hasAllFilesAccess()) {
             return WorkspaceExecutionUnavailable(
                 "Running commands needs All files access for workspaces opened from shared storage.",
             )

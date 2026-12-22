@@ -8,6 +8,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### 2026-12-22: Overhaul
+
+**Fixed**
+- Build works off Windows: removed the hardcoded JDK path, regenerated the Gradle wrapper.
+- Agent: Gemini never streamed; tool calls without arguments were dropped; Anthropic rejected
+  follow-up turns because of extra fields; OpenAI, Grok and Anthropic had no selectable models.
+- Data loss: keystrokes typed during a save, autosave overwriting agent or outside edits, tabs lost
+  on workspace switch, open tabs not following folder renames.
+- New files such as `Main.kt` keep their name. Cancelling a command could crash the app.
+- API keys are encrypted with the Android Keystore and left out of backups.
+
+**Added**
+- Stop button, request retries, workspace search, find and replace, go to line, auto-indent, word wrap,
+  font size, symbol row, inline terminal prompt with history, phone layout, light and high-contrast
+  themes applied everywhere.
+
+**Removed**
+- Placeholder controls: Extensions, "Debug Soon", fake progress bar.
+
 ### Added
 
 - **Git pull MVP:** `GitPullService`, commit-dialog **Pull** when behind, automatic pull+retry when

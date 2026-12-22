@@ -32,13 +32,13 @@ class ModelCatalogBuilderTest {
     }
 
     @Test
-    fun sectionAfterFetch_unlistedProvider_isNotListed() {
+    fun sectionAfterFetch_noKey_isNoKey() {
         val section = ModelCatalogBuilder.sectionAfterFetch(
             provider = LlmProvider.ANTHROPIC,
-            hasKey = true,
+            hasKey = false,
             fetchResult = Result.success(emptyList()),
         )
-        assertEquals(ProviderModelStatus.NotListed, section.status)
+        assertEquals(ProviderModelStatus.NoKey, section.status)
     }
 
     @Test

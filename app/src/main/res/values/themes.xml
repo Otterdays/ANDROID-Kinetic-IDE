@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Kinetic" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.Kinetic" parent="android:Theme.Material.NoActionBar">
+        <!-- Matches the default dark palette so launch does not flash white. -->
+        <item name="android:windowBackground">#FF060E20</item>
+    </style>
 </resources>

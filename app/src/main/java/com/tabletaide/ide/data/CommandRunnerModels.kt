@@ -25,6 +25,8 @@ data class CommandRunnerUiState(
     val terminalText: String = "",
     val outputText: String = "",
     val debugText: String = "",
+    /** Counts finished commands. Unlike [busy], a very short command cannot slip past observers. */
+    val completedRuns: Int = 0,
 )
 
 data class RunCommandDialogState(

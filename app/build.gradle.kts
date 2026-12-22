@@ -45,7 +45,7 @@ val githubOAuthClientId: String =
 
 android {
     namespace = "com.tabletaide.ide"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.tabletaide.ide"

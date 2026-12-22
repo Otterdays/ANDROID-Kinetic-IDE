@@ -15,7 +15,7 @@ class GitRepositoryResolver @Inject constructor() {
         if (treeUri == null) {
             return GitRepositoryUnavailable("Open a workspace to use git features.")
         }
-        if (!Environment.isExternalStorageManager()) {
+        if (!hasAllFilesAccess()) {
             return GitRepositoryUnavailable(
                 "Git workflow needs All files access for repos opened from shared storage.",
             )

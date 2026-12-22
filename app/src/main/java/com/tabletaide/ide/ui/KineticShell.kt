@@ -4,391 +4,306 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.Circle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DoneAll
-import androidx.compose.material.icons.filled.Extension
-import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Commit
 import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tabletaide.ide.data.GitRepoUiState
 import com.tabletaide.ide.ui.theme.KineticColors
 
+/** What the bottom bar switches between when there is no room for panes side by side. */
+enum class CompactPane(val label: String, val icon: ImageVector) {
+    Files("Files", Icons.Default.Inventory2),
+    Search("Search", Icons.Default.Search),
+    Editor("Editor", Icons.Default.Code),
+    Terminal("Terminal", Icons.Default.Terminal),
+    Agent("Agent", Icons.Default.SmartToy),
+}
+
 @Composable
-fun KineticNavRail(
-    section: RailSection,
-    onSection: (RailSection) -> Unit,
-    onOpenWorkspace: () -> Unit,
-    /** Command palette / quick search — does not switch rail section */
-    onSearch: () -> Unit,
-    onExtensionsStub: () -> Unit,
-    onOpenSettings: () -> Unit,
-    modifier: Modifier = Modifier,
+fun KineticBottomBar(
+    selected: CompactPane,
+    onSelect: (CompactPane) -> Unit,
 ) {
-    NavigationRail(
-        modifier = modifier
-            .width(80.dp)
-            .fillMaxHeight()
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        header = {
-            Text(
-                text = "KS",
-                color = KineticColors.railAccent,
-                fontWeight = FontWeight.Black,
-                fontSize = 22.sp,
-                modifier = Modifier.padding(vertical = 8.dp),
-            )
-        },
+    NavigationBar(
+        containerColor = KineticColors.surfaceContainerHigh,
+        windowInsets = WindowInsets(0),
+        modifier = Modifier.height(64.dp),
     ) {
-        Spacer(Modifier.height(8.dp))
-        NavigationRailItem(
-            selected = section == RailSection.Projects,
-            onClick = {
-                onSection(RailSection.Projects)
-                onOpenWorkspace()
-            },
-            icon = { Icon(Icons.Default.FolderOpen, null) },
-            label = { RailLabel("Projects") },
-            colors = railItemColors(section == RailSection.Projects),
-        )
-        NavigationRailItem(
-            selected = section == RailSection.Explorer,
-            onClick = { onSection(RailSection.Explorer) },
-            icon = { Icon(Icons.Default.Inventory2, null) },
-            label = { RailLabel("Explorer") },
-            colors = railItemColors(section == RailSection.Explorer),
-        )
-        NavigationRailItem(
-            selected = false,
-            onClick = onSearch,
-            icon = { Icon(Icons.Default.Search, null) },
-            label = { RailLabel("Search") },
-            colors = railItemColors(false),
-        )
-        NavigationRailItem(
-            selected = section == RailSection.Extensions,
-            onClick = {
-                onSection(RailSection.Extensions)
-                onExtensionsStub()
-            },
-            icon = { Icon(Icons.Default.Extension, null) },
-            label = { RailLabel("Extensions") },
-            colors = railItemColors(section == RailSection.Extensions),
-        )
-        Spacer(Modifier.weight(1f))
-        IconButton(
-            onClick = { /* AI panel always visible */ },
-            modifier = Modifier
-                .padding(bottom = 8.dp)
-                .clip(RoundedCornerShape(50))
-                .background(KineticColors.onSurface.copy(alpha = 0.06f)),
-        ) {
-            Icon(
-                Icons.Default.SmartToy,
-                contentDescription = "AI",
-                tint = KineticColors.railAccent,
+        CompactPane.entries.forEach { pane ->
+            NavigationBarItem(
+                selected = pane == selected,
+                onClick = { onSelect(pane) },
+                icon = { Icon(pane.icon, contentDescription = null) },
+                label = { Text(pane.label, fontSize = 11.sp, maxLines = 1) },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = KineticColors.railAccent,
+                    selectedTextColor = KineticColors.railAccent,
+                    indicatorColor = KineticColors.railAccent.copy(alpha = 0.18f),
+                    unselectedIconColor = KineticColors.onSurfaceVariant,
+                    unselectedTextColor = KineticColors.onSurfaceVariant,
+                ),
             )
         }
-        NavigationRailItem(
-            selected = false,
-            onClick = onOpenSettings,
-            icon = { Icon(Icons.Default.Settings, null) },
-            label = { RailLabel("Settings") },
-            colors = NavigationRailItemDefaults.colors(
-                unselectedIconColor = KineticColors.onSurfaceVariant,
-                unselectedTextColor = KineticColors.onSurfaceVariant,
-            ),
-        )
     }
 }
 
 @Composable
-private fun RailLabel(text: String) {
-    Text(
-        text = text.uppercase(),
-        fontSize = 9.sp,
-        letterSpacing = 0.08.sp,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-    )
+fun KineticNavRail(
+    /** Null when the side pane is closed. */
+    openSection: RailSection?,
+    terminalVisible: Boolean,
+    agentVisible: Boolean,
+    onSection: (RailSection) -> Unit,
+    onToggleTerminal: () -> Unit,
+    onToggleAgent: () -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    NavigationRail(
+        modifier = modifier.width(80.dp).fillMaxHeight(),
+        containerColor = KineticColors.surfaceContainerHigh,
+        windowInsets = WindowInsets(0),
+    ) {
+        Column(
+            Modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            RailButton("Explorer", Icons.Default.Inventory2, openSection == RailSection.Explorer) {
+                onSection(RailSection.Explorer)
+            }
+            RailButton("Search", Icons.Default.Search, openSection == RailSection.Search) {
+                onSection(RailSection.Search)
+            }
+            RailButton("Terminal", Icons.Default.Terminal, terminalVisible, onToggleTerminal)
+            RailButton("Agent", Icons.Default.SmartToy, agentVisible, onToggleAgent)
+            RailButton("Settings", Icons.Default.Settings, false, onOpenSettings)
+        }
+    }
 }
 
 @Composable
-private fun railItemColors(selected: Boolean) = NavigationRailItemDefaults.colors(
-    selectedIconColor = KineticColors.railAccent,
-    selectedTextColor = KineticColors.railAccent,
-    indicatorColor = KineticColors.railAccent.copy(alpha = 0.18f),
-    unselectedIconColor = KineticColors.onSurfaceVariant,
-    unselectedTextColor = KineticColors.onSurfaceVariant,
-)
+private fun RailButton(label: String, icon: ImageVector, selected: Boolean, onClick: () -> Unit) {
+    NavigationRailItem(
+        selected = selected,
+        onClick = onClick,
+        icon = { Icon(icon, contentDescription = null) },
+        label = { Text(label, fontSize = 11.sp, maxLines = 1) },
+        colors = NavigationRailItemDefaults.colors(
+            selectedIconColor = KineticColors.railAccent,
+            selectedTextColor = KineticColors.railAccent,
+            indicatorColor = KineticColors.railAccent.copy(alpha = 0.18f),
+            unselectedIconColor = KineticColors.onSurfaceVariant,
+            unselectedTextColor = KineticColors.onSurfaceVariant,
+        ),
+    )
+}
 
 @Composable
 fun KineticTopBar(
     tabs: List<EditorTab>,
     selectedIndex: Int,
+    compact: Boolean,
     canUndoNow: Boolean,
     canRedoNow: Boolean,
     gitState: GitRepoUiState,
+    runnerAvailable: Boolean,
     runnerBusy: Boolean,
     onSelectTab: (Int) -> Unit,
     onCloseTab: (Int) -> Unit,
     onSave: () -> Unit,
-    onSaveAll: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onOpenCommitDialog: () -> Unit,
     onExecute: () -> Unit,
-    agentBusy: Boolean,
+    onOpenPalette: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tabScroll = rememberScrollState()
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(56.dp)
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.92f))
-            .padding(horizontal = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "Kinetic IDE",
-                color = KineticColors.railAccent,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 2.sp,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(end = 16.dp),
-            )
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(tabScroll),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                tabs.forEachIndexed { index, tab ->
-                    val sel = index == selectedIndex
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(end = 4.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = tab.fileName + if (tab.dirty) " ·" else "",
-                                fontSize = 13.sp,
-                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (sel) KineticColors.railAccent else KineticColors.onSurfaceVariant,
-                                modifier = Modifier
-                                    .clickable { onSelectTab(index) }
-                                    .padding(start = 8.dp, top = 12.dp, bottom = 4.dp),
-                            )
-                            IconButton(
-                                onClick = { onCloseTab(index) },
-                                modifier = Modifier.size(28.dp),
-                            ) {
-                                Icon(
-                                    Icons.Default.Close,
-                                    contentDescription = "Close tab",
-                                    tint = KineticColors.onSurfaceVariant,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        }
-                        if (sel) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(2.dp)
-                                    .background(KineticColors.railAccent),
-                            )
-                        } else {
-                            Spacer(Modifier.height(2.dp))
-                        }
-                    }
-                }
-            }
-        }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (gitState.available) {
+    val actions: @Composable () -> Unit = {
+        if (gitState.available) {
+            TextButton(onClick = onOpenCommitDialog) {
+                Icon(Icons.Default.Commit, contentDescription = null, modifier = Modifier.size(18.dp))
                 Text(
-                    text = buildString {
+                    buildString {
                         append(gitState.branchName)
                         if (gitState.aheadCount > 0 || gitState.behindCount > 0) {
                             append(" +${gitState.aheadCount}/-${gitState.behindCount}")
                         }
                     },
-                    fontSize = 11.sp,
-                    color = KineticColors.railAccent,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                )
-                Text(
-                    text = "Commit",
                     fontSize = 12.sp,
-                    color = KineticColors.onSurface,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                        .clickable(onClick = onOpenCommitDialog)
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 6.dp).widthIn(max = 140.dp),
                 )
             }
-            Text(
-                text = if (agentBusy) "Agent…" else "Ready",
-                fontSize = 11.sp,
-                color = KineticColors.onSurfaceVariant,
-            )
-            IconButton(onClick = onUndo, enabled = canUndoNow) {
-                Icon(
-                    Icons.AutoMirrored.Filled.Undo,
-                    "Undo",
-                    tint = if (canUndoNow) KineticColors.onSurface else KineticColors.outline.copy(alpha = 0.4f),
-                )
+        }
+        IconButton(onClick = onUndo, enabled = canUndoNow) { Icon(Icons.AutoMirrored.Filled.Undo, "Undo") }
+        IconButton(onClick = onRedo, enabled = canRedoNow) { Icon(Icons.AutoMirrored.Filled.Redo, "Redo") }
+        IconButton(onClick = onSave, enabled = tabs.getOrNull(selectedIndex)?.dirty == true) {
+            Icon(Icons.Default.Save, "Save")
+        }
+        IconButton(onClick = onExecute, enabled = runnerAvailable) {
+            if (runnerBusy) {
+                Icon(Icons.Default.Stop, "Stop command", tint = KineticColors.error)
+            } else {
+                Icon(Icons.Default.PlayArrow, "Run a command", tint = if (runnerAvailable) KineticColors.primary else KineticColors.outline)
             }
-            IconButton(onClick = onRedo, enabled = canRedoNow) {
-                Icon(
-                    Icons.AutoMirrored.Filled.Redo,
-                    "Redo",
-                    tint = if (canRedoNow) KineticColors.onSurface else KineticColors.outline.copy(alpha = 0.4f),
-                )
-            }
-            IconButton(onClick = onSave, enabled = tabs.isNotEmpty()) {
-                Icon(Icons.Default.Save, "Save", tint = KineticColors.primary)
-            }
-            IconButton(onClick = onSaveAll, enabled = tabs.any { it.dirty }) {
-                Icon(Icons.Default.DoneAll, "Save all", tint = KineticColors.primary)
-            }
-            Text(
-                text = "Debug Soon",
-                fontSize = 12.sp,
-                color = KineticColors.onSurfaceVariant.copy(alpha = 0.55f),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-            )
+        }
+        IconButton(onClick = onOpenPalette) { Icon(Icons.Default.MoreVert, "All commands") }
+    }
+    if (compact) {
+        Column(modifier.fillMaxWidth().background(KineticColors.surface)) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) { actions() }
+            if (tabs.isNotEmpty()) EditorTabStrip(tabs, selectedIndex, onSelectTab, onCloseTab)
+        }
+    } else {
+        Row(
+            modifier.fillMaxWidth().height(52.dp).background(KineticColors.surface).padding(end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            EditorTabStrip(tabs, selectedIndex, onSelectTab, onCloseTab, Modifier.weight(1f))
+            actions()
+        }
+    }
+}
+
+@Composable
+private fun EditorTabStrip(
+    tabs: List<EditorTab>,
+    selectedIndex: Int,
+    onSelectTab: (Int) -> Unit,
+    onCloseTab: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val state = rememberLazyListState()
+    LaunchedEffect(selectedIndex, tabs.size) {
+        if (selectedIndex in tabs.indices) state.animateScrollToItem(selectedIndex)
+    }
+    LazyRow(modifier, state = state, verticalAlignment = Alignment.CenterVertically) {
+        itemsIndexed(tabs, key = { _, tab -> tab.path }) { index, tab ->
+            val selected = index == selectedIndex
+            val accent = KineticColors.railAccent
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(
-                        Brush.linearGradient(
-                            listOf(KineticColors.primary, KineticColors.primaryDim),
-                        ),
-                    )
-                    .clickable(onClick = onExecute)
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .height(48.dp)
+                    .clickable { onSelectTab(index) }
+                    .drawBehind {
+                        if (selected) {
+                            val bar = 2.dp.toPx()
+                            drawRect(accent, Offset(0f, size.height - bar), Size(size.width, bar))
+                        }
+                    }
+                    .padding(start = 12.dp),
             ) {
-                Icon(
-                    Icons.Default.PlayArrow,
-                    null,
-                    tint = KineticColors.onPrimaryFixed,
-                    modifier = Modifier.size(18.dp),
-                )
                 Text(
-                    text = if (runnerBusy) "Cancel" else "Execute",
+                    text = tab.fileName,
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = KineticColors.onPrimaryFixed,
-                    modifier = Modifier.padding(start = 4.dp),
+                    maxLines = 1,
+                    color = when {
+                        tab.conflicted -> KineticColors.error
+                        selected -> KineticColors.onSurface
+                        else -> KineticColors.onSurfaceVariant
+                    },
                 )
+                IconButton(onClick = { onCloseTab(index) }, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        // A dot marks unsaved work, as in most editors.
+                        if (tab.dirty) Icons.Default.Circle else Icons.Default.Close,
+                        contentDescription = if (tab.dirty) "Close ${tab.fileName}, unsaved" else "Close ${tab.fileName}",
+                        tint = if (tab.dirty) KineticColors.primary else KineticColors.onSurfaceVariant,
+                        modifier = Modifier.size(if (tab.dirty) 10.dp else 16.dp),
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-fun BreadcrumbBar(
-    path: String?,
-    modifier: Modifier = Modifier,
-) {
-    val parts = path?.split('/')?.filter { it.isNotEmpty() } ?: emptyList()
-    Row(
+fun BreadcrumbBar(path: String, modifier: Modifier = Modifier) {
+    val folder = path.substringBeforeLast('/', "")
+    Text(
+        text = buildAnnotatedString {
+            if (folder.isNotEmpty()) {
+                withStyle(SpanStyle(KineticColors.onSurfaceVariant)) { append(folder.replace("/", " / ") + " / ") }
+            }
+            append(path.substringAfterLast('/'))
+        },
+        fontSize = 12.sp,
+        color = KineticColors.onSurface,
+        fontFamily = FontFamily.Monospace,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
         modifier = modifier
             .fillMaxWidth()
-            .height(32.dp)
-            .background(KineticColors.surfaceContainerLowest.copy(alpha = 0.35f))
-            .padding(horizontal = 36.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (parts.isEmpty()) {
-            Text(
-                text = "NO FILE OPEN",
-                fontSize = 10.sp,
-                letterSpacing = 1.2.sp,
-                color = KineticColors.onSurfaceVariant,
-                fontFamily = FontFamily.Monospace,
-            )
-        } else {
-            parts.forEachIndexed { i, seg ->
-                if (i > 0) {
-                    Text(
-                        "/",
-                        fontSize = 10.sp,
-                        color = KineticColors.onSurfaceVariant.copy(alpha = 0.5f),
-                        modifier = Modifier.padding(horizontal = 6.dp),
-                    )
-                }
-                Text(
-                    text = seg.uppercase(),
-                    fontSize = 10.sp,
-                    letterSpacing = 1.sp,
-                    color = if (i == parts.lastIndex) KineticColors.onSurface else KineticColors.onSurfaceVariant,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
-        }
-    }
+            .background(KineticColors.surfaceContainerLow)
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+    )
 }
 
 @Composable
 fun KineticStatusBar(
-    activePath: String?,
+    activeTab: EditorTab?,
     agentBusy: Boolean,
     gitState: GitRepoUiState,
     modifier: Modifier = Modifier,
@@ -400,60 +315,28 @@ fun KineticStatusBar(
             .background(KineticColors.background)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text(
-            "Kinetic IDE",
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            color = KineticColors.onSurfaceVariant.copy(alpha = 0.6f),
-        )
-        Text(
-            if (gitState.available) gitState.branchName else "NO GIT",
-            fontSize = 10.sp,
-            color = if (gitState.available) KineticColors.railAccent else KineticColors.onSurfaceVariant,
-            modifier = Modifier.padding(start = 16.dp),
-            fontFamily = FontFamily.Monospace,
-        )
+        StatusText(if (gitState.available) gitState.branchName else "No git")
         if (gitState.available) {
-            Text(
-                "S:${gitState.stagedCount} U:${gitState.unstagedCount} N:${gitState.untrackedCount}",
-                fontSize = 10.sp,
-                color = KineticColors.onSurfaceVariant,
-                modifier = Modifier.padding(start = 12.dp),
-                fontFamily = FontFamily.Monospace,
+            StatusText(
+                "${gitState.stagedCount} staged, ${gitState.unstagedCount} changed, ${gitState.untrackedCount} new",
             )
         }
-        Text(
-            activePath?.substringAfterLast('/') ?: "—",
-            fontSize = 10.sp,
-            color = KineticColors.onSurfaceVariant,
-            modifier = Modifier.padding(start = 12.dp),
-            fontFamily = FontFamily.Monospace,
-        )
-        Text(
-            "UTF-8",
-            fontSize = 10.sp,
-            color = KineticColors.onSurfaceVariant,
-            modifier = Modifier.padding(start = 12.dp),
-            fontFamily = FontFamily.Monospace,
-        )
         Spacer(Modifier.weight(1f))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(
-                        if (agentBusy) KineticColors.primary else KineticColors.onSurfaceVariant.copy(alpha = 0.4f),
-                    ),
-            )
-            Text(
-                text = if (agentBusy) "AI LIVE" else "AI READY",
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                color = KineticColors.onSurfaceVariant,
-                modifier = Modifier.padding(start = 6.dp),
-            )
+        if (agentBusy) StatusText("Agent working", KineticColors.primary)
+        activeTab?.let { tab ->
+            val position = remember(tab.content, tab.selectionStart) {
+                val caret = tab.selectionStart.coerceIn(0, tab.content.length)
+                val before = tab.content.substring(0, caret)
+                "Ln ${before.count { it == '\n' } + 1}, Col ${caret - before.lastIndexOf('\n')}"
+            }
+            StatusText(position)
         }
     }
+}
+
+@Composable
+private fun StatusText(text: String, color: Color = KineticColors.onSurfaceVariant) {
+    Text(text, fontSize = 11.sp, color = color, fontFamily = FontFamily.Monospace, maxLines = 1)
 }

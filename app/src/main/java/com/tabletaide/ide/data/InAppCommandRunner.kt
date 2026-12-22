@@ -1,6 +1,7 @@
 package com.tabletaide.ide.data
 
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,9 +16,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedReader
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.text.SimpleDateFormat
@@ -29,6 +33,7 @@ import javax.inject.Singleton
 
 private const val SHELL_PATH = "/system/bin/sh"
 private const val MAX_TERMINAL_CHARS = 24_000
+private const val TOOL_TIMEOUT_MS = 120_000L
 
 @Singleton
 class InAppCommandRunner @Inject constructor(
@@ -114,9 +119,13 @@ class InAppCommandRunner @Inject constructor(
             )
         }
         cancelRequested = false
-        val result = executionMutex.withLock {
-            executeProcess(prepared.target, prepared.command)
-        }
+        val result = withTimeoutOrNull(TOOL_TIMEOUT_MS) {
+            executionMutex.withLock {
+                executeProcess(prepared.target, prepared.command)
+            }
+        } ?: return@withContext Result.failure(
+            IllegalStateException("Command timed out after ${TOOL_TIMEOUT_MS / 1000} seconds and was stopped."),
+        )
         if (result.wasCancelled || result.exitCode != 0) {
             Result.failure(IllegalStateException(result.toToolResultText()))
         } else {
@@ -201,18 +210,19 @@ class InAppCommandRunner @Inject constructor(
                     lastCommand = command,
                     errorMessage = null,
                     terminalText = appendBounded(
-                        defaultTerminalText(target),
+                        current.terminalText.ifBlank { defaultTerminalText(target) },
                         "$ $command",
                     ),
                     outputText = "Running: $command",
                     debugText = buildDebugLine("Launching $command"),
                 )
             }
-            _events.emit("Running: $command")
             val process = ProcessBuilder(SHELL_PATH, "-c", command)
                 .directory(target.workTree)
                 .start()
             activeProcess = process
+            // There is no way to type into a command, so readers like `cat` must see EOF.
+            process.outputStream.close()
             appendDebug("Process started in ${target.workTree.absolutePath}")
             val stdoutJob = scope.launch {
                 readStream(process.inputStream) { line ->
@@ -228,7 +238,7 @@ class InAppCommandRunner @Inject constructor(
                     appendOutput("[stderr] $line")
                 }
             }
-            val exitCode = process.waitFor()
+            val exitCode = runInterruptible { process.waitFor() }
             stdoutJob.join()
             stderrJob.join()
             val wasCancelled = cancelRequested
@@ -264,12 +274,8 @@ class InAppCommandRunner @Inject constructor(
                     ),
                 )
             }
-            val event = when {
-                wasCancelled -> cancellationNotice
-                exitCode == 0 -> "Command finished successfully."
-                else -> "Command failed with exit code $exitCode."
-            }
-            _events.emit(event)
+            // The terminal already shows the exit code, so there is nothing else to announce.
+            if (wasCancelled) _events.emit(cancellationNotice)
             return CommandExecutionResult(
                 command = command,
                 exitCode = exitCode,
@@ -277,6 +283,19 @@ class InAppCommandRunner @Inject constructor(
                 stdout = stdoutBuffer.toString().trimEnd(),
                 stderr = stderrBuffer.toString().trimEnd(),
             )
+        } catch (e: CancellationException) {
+            activeProcess?.destroyForcibly()
+            activeProcess = null
+            cancelRequested = false
+            _uiState.update { current ->
+                current.copy(
+                    busy = false,
+                    currentCommand = "",
+                    terminalText = appendBounded(current.terminalText, "[stopped]"),
+                    outputText = appendBounded(current.outputText, "[stopped]"),
+                )
+            }
+            throw e
         } catch (e: Exception) {
             val message = e.message ?: "Command execution failed."
             activeProcess = null
@@ -302,6 +321,7 @@ class InAppCommandRunner @Inject constructor(
             )
         } finally {
             runJob = null
+            _uiState.update { it.copy(completedRuns = it.completedRuns + 1) }
         }
     }
 
@@ -309,11 +329,15 @@ class InAppCommandRunner @Inject constructor(
         stream: InputStream,
         onLine: (String) -> Unit,
     ) {
-        BufferedReader(InputStreamReader(stream)).use { reader ->
-            while (true) {
-                val line = reader.readLine() ?: break
-                onLine(line)
+        try {
+            BufferedReader(InputStreamReader(stream)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    onLine(line)
+                }
             }
+        } catch (_: IOException) {
+            // Killing the process closes its pipes under a blocked read. That is not an error.
         }
     }
 
@@ -345,9 +369,7 @@ class InAppCommandRunner @Inject constructor(
 
     private fun defaultTerminalText(target: WorkspaceExecutionReady): String {
         return buildString {
-            appendLine("kinetic-syntax")
-            appendLine("Workspace: ${target.workspaceLabel}")
-            append("Ready — run a command from the toolbar, command palette, or terminal panel.")
+            append("${target.workTree.absolutePath}\nEach command starts in this folder.")
         }
     }
 

@@ -39,10 +39,19 @@ class ToolRouter @Inject constructor(
                 put("type", "object")
                 put(
                     "properties",
-                    JSONObject().put(
-                        "path",
-                        JSONObject().put("type", "string").put("description", "Relative path, use / separators"),
-                    ),
+                    JSONObject()
+                        .put(
+                            "path",
+                            JSONObject().put("type", "string").put("description", "Relative path, use / separators"),
+                        )
+                        .put(
+                            "start_line",
+                            JSONObject().put("type", "integer").put("description", "Optional first line, 1-based."),
+                        )
+                        .put(
+                            "max_lines",
+                            JSONObject().put("type", "integer").put("description", "Optional number of lines."),
+                        ),
                 )
                 put("required", JSONArray().put("path"))
             })
@@ -203,7 +212,13 @@ class ToolRouter @Inject constructor(
                     return@withContext "Error: .git paths are hidden from agent file tools by default"
                 }
                 workspace.readText(path).fold(
-                    onSuccess = { it },
+                    onSuccess = {
+                        sliceForModel(
+                            text = it,
+                            startLine = input.optInt("start_line", 1),
+                            maxLines = input.optInt("max_lines", Int.MAX_VALUE),
+                        )
+                    },
                     onFailure = { "Error: ${it.message}" },
                 )
             }
@@ -270,7 +285,7 @@ class ToolRouter @Inject constructor(
                     text.lineSequence().forEachIndexed { idx, line ->
                         if (regex.containsMatchIn(line)) {
                             out.append(row.path).append(':').append(idx + 1).append(": ")
-                                .append(line.trimEnd()).append('\n')
+                                .append(line.trimEnd().take(MAX_SEARCH_LINE_CHARS)).append('\n')
                             matchCount++
                             if (matchCount >= maxMatches) {
                                 out.append("... match cap reached (").append(maxMatches).append(")\n")
@@ -346,7 +361,25 @@ class ToolRouter @Inject constructor(
         return path.split('/').any { it == ".git" }
     }
 
-    private companion object {
+    internal companion object {
+        const val MAX_READ_CHARS = 100_000
+        const val MAX_SEARCH_LINE_CHARS = 400
+
+        /** Bounds how much of a file enters the conversation, saying so when it cuts anything. */
+        fun sliceForModel(text: String, startLine: Int, maxLines: Int): String {
+            val first = startLine.coerceAtLeast(1)
+            val wholeFile = first == 1 && maxLines == Int.MAX_VALUE
+            val selected = if (wholeFile) {
+                text
+            } else {
+                text.lineSequence().drop(first - 1).take(maxLines.coerceAtLeast(1)).joinToString("\n")
+            }
+            if (selected.length <= MAX_READ_CHARS) return selected
+            val cut = selected.take(MAX_READ_CHARS)
+            val nextLine = first + cut.count { it == '\n' }
+            return "$cut\n... truncated; continue with start_line=$nextLine"
+        }
+
         const val DEFAULT_LIST_LIMIT = 200
         const val MAX_LIST_LIMIT = 500
         const val DEFAULT_SEARCH_LIMIT = 100

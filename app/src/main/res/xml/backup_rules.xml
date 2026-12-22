@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
     <exclude domain="sharedpref" path="kinetic_git_auth.xml" />
+    <exclude domain="sharedpref" path="kinetic_llm_settings.xml" />
+    <exclude domain="sharedpref" path="kinetic_editor_session.xml" />
 </full-backup-content>

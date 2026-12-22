@@ -2,6 +2,7 @@ package com.tabletaide.ide.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -29,7 +30,6 @@ import com.tabletaide.ide.data.LlmModelCatalog
 import com.tabletaide.ide.data.LlmModelOption
 import com.tabletaide.ide.data.LlmProvider
 import com.tabletaide.ide.data.ModelPickerUiState
-import com.tabletaide.ide.data.ProviderModelSection
 import com.tabletaide.ide.data.ProviderModelStatus
 
 @Composable
@@ -47,7 +47,7 @@ fun ModelPickerDialog(
     if (!visible) return
 
     LaunchedEffect(visible) {
-        if (visible) onLoadModels()
+        if (!pickerState.loaded && !pickerState.loading) onLoadModels()
     }
 
     var filter by remember { mutableStateOf("") }
@@ -69,7 +69,7 @@ fun ModelPickerDialog(
                     singleLine = true,
                 )
                 Text(
-                    text = "Gemini and OpenRouter load live. Other providers need a manual model ID later.",
+                    text = "Lists come live from each provider you have a key for.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
@@ -104,7 +104,6 @@ fun ModelPickerDialog(
                             ProviderSectionHeader(
                                 provider = provider,
                                 hasKey = hasKey,
-                                section = section,
                             )
                         }
                         when (section.status) {
@@ -116,16 +115,6 @@ fun ModelPickerDialog(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         style = MaterialTheme.typography.bodySmall,
                                         modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp),
-                                    )
-                                }
-                            }
-                            ProviderModelStatus.NotListed -> {
-                                item(key = "notlisted-${provider.id}") {
-                                    Text(
-                                        text = "Model list not available yet",
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        modifier = Modifier.padding(vertical = 6.dp, horizontal = 4.dp),
                                     )
                                 }
                             }
@@ -183,8 +172,13 @@ fun ModelPickerDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onOpenApiKeys) {
-                Text("API keys")
+            Row {
+                TextButton(onClick = onLoadModels, enabled = !pickerState.loading) {
+                    Text("Refresh")
+                }
+                TextButton(onClick = onOpenApiKeys) {
+                    Text("API keys")
+                }
             }
         },
         confirmButton = {
@@ -199,17 +193,13 @@ fun ModelPickerDialog(
 private fun ProviderSectionHeader(
     provider: LlmProvider,
     hasKey: Boolean,
-    section: ProviderModelSection,
 ) {
     Column(modifier = Modifier.padding(top = 10.dp, bottom = 4.dp)) {
         HorizontalDivider()
         Text(
             text = buildString {
                 append(provider.displayName)
-                when {
-                    !hasKey -> append(" · needs API key")
-                    section.status == ProviderModelStatus.NotListed -> append(" · list not wired")
-                }
+                if (!hasKey) append(" · needs API key")
             },
             style = MaterialTheme.typography.labelLarge,
             color = if (hasKey) {

@@ -44,7 +44,7 @@ fun AgentToolApprovalDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
             ) {
                 Text(
-                    text = "The AI agent wants to perform a ${approvalState.riskClass.displayName.lowercase()} action.",
+                    text = "The agent is asking for permission: ${approvalState.riskClass.displayName.lowercase()}.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(

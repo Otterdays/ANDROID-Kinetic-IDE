@@ -23,7 +23,12 @@ class EditorSessionStore @Inject constructor(
 ) {
     private val prefs get() = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
+    private var lastSaved: PersistedEditorSnapshot? = null
+
     fun saveSnapshot(snapshot: PersistedEditorSnapshot) {
+        // Called on a timer; skip re-serialising every open buffer when nothing changed.
+        if (snapshot == lastSaved) return
+        lastSaved = snapshot
         val arr = JSONArray()
         snapshot.tabs.forEach { t ->
             arr.put(
@@ -59,7 +64,9 @@ class EditorSessionStore @Inject constructor(
                             path = o.getString("path"),
                             fileName = o.getString("fileName"),
                             content = o.getString("content"),
-                            lastPersisted = o.optString("lastPersisted").ifEmpty {
+                            lastPersisted = if (o.has("lastPersisted")) {
+                                o.getString("lastPersisted")
+                            } else {
                                 o.getString("content")
                             },
                             scrollPx = o.optInt("scrollPx", 0),

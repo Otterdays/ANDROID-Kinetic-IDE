@@ -9,12 +9,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.HorizontalDivider
@@ -22,11 +25,20 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
@@ -35,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tabletaide.ide.ui.theme.KineticColors
@@ -67,46 +80,20 @@ fun FileTreePane(
 ) {
     var menuRow by remember { mutableStateOf<ExplorerItem?>(null) }
     var renameTarget by remember { mutableStateOf<ExplorerItem?>(null) }
-    var renameDraft by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<ExplorerItem?>(null) }
     var createFileParent by remember { mutableStateOf<String?>(null) }
 
     val favShown = remember(favoritePaths) { favoritePaths.take(12) }
     val favSet = remember(favoritePaths) { favoritePaths.toSet() }
     val recentShown = remember(recentPaths, favSet) {
-        recentPaths.asSequence().filterNot { it in favSet }.take(14).toList()
+        recentPaths.asSequence().filterNot { it in favSet }.take(5).toList()
     }
 
     /** Parent directory relative path trimmed, or blank for root (`null` means no dialog showing). */
     var newFolderParent by remember { mutableStateOf<String?>(null) }
 
     renameTarget?.let { row ->
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            title = { Text("Rename") },
-            text = {
-                OutlinedTextField(
-                    value = renameDraft,
-                    onValueChange = { renameDraft = it },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val name = renameDraft.trim()
-                        if (name.isNotEmpty()) {
-                            onRename(row, name)
-                        }
-                        renameTarget = null
-                    },
-                ) { Text("Apply") }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
-            },
-        )
+        NameDialog("Rename", "Rename", row.displayName, onDismiss = { renameTarget = null }) { onRename(row, it) }
     }
 
     deleteTarget?.let { row ->
@@ -128,71 +115,14 @@ fun FileTreePane(
         )
     }
 
-    createFileParent?.let { parentKey ->
-        var nameDraft by remember(createFileParent) { mutableStateOf("untitled.txt") }
-        AlertDialog(
-            onDismissRequest = { createFileParent = null },
-            title = { Text("New file") },
-            text = {
-                OutlinedTextField(
-                    value = nameDraft,
-                    onValueChange = { nameDraft = it },
-                    label = { Text("File name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val n = nameDraft.trim()
-                        if (n.isNotEmpty()) {
-                            onCreateFile(if (parentKey.isEmpty()) "" else parentKey, n)
-                        }
-                        createFileParent = null
-                    },
-                ) { Text("Create") }
-            },
-            dismissButton = {
-                TextButton(onClick = { createFileParent = null }) { Text("Cancel") }
-            },
-        )
+    createFileParent?.let { parent ->
+        NameDialog("New file", "Create", onDismiss = { createFileParent = null }) { onCreateFile(parent, it) }
     }
 
-    newFolderParent?.let { folderParentTrimmed ->
-        var folderDraft by remember(newFolderParent) { mutableStateOf("new-folder") }
-        AlertDialog(
-            onDismissRequest = { newFolderParent = null },
-            title = { Text("New folder") },
-            text = {
-                OutlinedTextField(
-                    value = folderDraft,
-                    onValueChange = { folderDraft = it },
-                    label = { Text("Folder name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val n = folderDraft.trim()
-                        if (n.isNotEmpty()) {
-                            val rel = if (folderParentTrimmed.isEmpty()) {
-                                n.trim('/')
-                            } else {
-                                "${folderParentTrimmed.trim('/')}/$n".trim('/')
-                            }
-                            onCreateFolderRelative(rel)
-                        }
-                        newFolderParent = null
-                    },
-                ) { Text("Create") }
-            },
-            dismissButton = {
-                TextButton(onClick = { newFolderParent = null }) { Text("Cancel") }
-            },
-        )
+    newFolderParent?.let { parent ->
+        NameDialog("New folder", "Create", onDismiss = { newFolderParent = null }) {
+            onCreateFolderRelative("$parent/$it".trim('/'))
+        }
     }
 
     Column(
@@ -218,14 +148,6 @@ fun FileTreePane(
             placeholder = { Text("Filter tree…", fontSize = 12.sp) },
             singleLine = true,
         )
-        Text(
-            text = "Open folder",
-            color = KineticColors.primary,
-            fontSize = 13.sp,
-            modifier = Modifier
-                .padding(horizontal = 14.dp, vertical = 4.dp)
-                .clickable(onClick = onOpenWorkspace),
-        )
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -241,6 +163,14 @@ fun FileTreePane(
                 onClick = { newFolderParent = "" },
             ) {
                 Text("New folder")
+            }
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = onOpenWorkspace) {
+                Icon(
+                    Icons.Default.FolderOpen,
+                    contentDescription = "Open another folder",
+                    tint = KineticColors.primary,
+                )
             }
         }
         LazyColumn(
@@ -329,9 +259,7 @@ fun FileTreePane(
                             )
                             .padding(
                                 start = (10 + item.depth * 10).dp,
-                                top = 5.dp,
-                                bottom = 5.dp,
-                                end = 8.dp,
+                                end = 4.dp,
                             ),
                     ) {
                         if (item.isDirectory && visibleRow.canExpand) {
@@ -363,8 +291,18 @@ fun FileTreePane(
                             color = if (item.path == selectedPath) KineticColors.primary
                             else MaterialTheme.colorScheme.onSurface,
                             fontSize = 13.sp,
-                            modifier = Modifier.padding(start = 8.dp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(start = 8.dp),
                         )
+                        IconButton(onClick = { menuRow = item }, modifier = Modifier.size(36.dp)) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = "Actions for ${item.displayName}",
+                                tint = KineticColors.outline,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                     DropdownMenu(
                         expanded = menuOpen,
@@ -399,14 +337,6 @@ fun FileTreePane(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text("Rename") },
-                                onClick = {
-                                    menuRow = null
-                                    renameDraft = item.displayName
-                                    renameTarget = item
-                                },
-                            )
-                            DropdownMenuItem(
                                 text = { Text("Duplicate") },
                                 onClick = {
                                     menuRow = null
@@ -414,6 +344,13 @@ fun FileTreePane(
                                 },
                             )
                         }
+                        DropdownMenuItem(
+                            text = { Text("Rename") },
+                            onClick = {
+                                menuRow = null
+                                renameTarget = item
+                            },
+                        )
                         DropdownMenuItem(
                             text = { Text("Delete") },
                             onClick = {
@@ -443,6 +380,47 @@ fun FileTreePane(
             }
         }
     }
+}
+
+@Composable
+private fun NameDialog(
+    title: String,
+    action: String,
+    initial: String = "",
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit,
+) {
+    // Preselect the part before the extension, which is what people usually change.
+    var draft by remember {
+        val stem = initial.lastIndexOf('.').let { if (it > 0) it else initial.length }
+        mutableStateOf(TextFieldValue(initial, TextRange(0, stem)))
+    }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    val name = draft.text.trim()
+    val submit = {
+        if (name.isNotEmpty()) {
+            onSubmit(name)
+            onDismiss()
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                label = { Text("Name") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submit() }),
+                modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            )
+        },
+        confirmButton = { TextButton(onClick = submit, enabled = name.isNotEmpty()) { Text(action) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable

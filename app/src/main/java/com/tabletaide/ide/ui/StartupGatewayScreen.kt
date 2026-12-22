@@ -11,6 +11,7 @@ import android.text.format.DateUtils
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -68,6 +69,7 @@ import com.tabletaide.ide.ui.theme.KineticColors
 fun StartupGatewayScreen(
     recentWorkspaces: List<RecentWorkspaceEntry>,
     statusMessage: String?,
+    onStatusShown: () -> Unit,
     cloneUiState: GitCloneUiState,
     githubOAuthState: GitHubOAuthUiState,
     checkAllFilesAccess: () -> Boolean,
@@ -130,6 +132,7 @@ fun StartupGatewayScreen(
         val message = statusMessage?.trim().orEmpty()
         if (message.isNotEmpty()) {
             snackbarHostState.showSnackbar(message)
+            onStatusShown()
         }
     }
 
@@ -244,23 +247,16 @@ fun StartupGatewayScreen(
             ) {
                 Column {
                     Text(
-                        text = "Welcome back, Architect.",
+                        text = "Kinetic IDE",
                         style = MaterialTheme.typography.headlineLarge,
                         color = KineticColors.onSurface,
                         fontWeight = FontWeight.Black,
                     )
                     Text(
-                        text = "Start clean, reopen a workspace, or stage a repository import.",
+                        text = "Create a project, open a folder, or clone a repository.",
                         color = KineticColors.onSurfaceVariant,
                         style = MaterialTheme.typography.bodyLarge,
                         modifier = Modifier.padding(top = 8.dp),
-                    )
-                    Text(
-                        text = "The IDE shell will still resume directly whenever a prior session"
-                            + " can be restored.",
-                        color = KineticColors.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(top = 10.dp),
                     )
                     Text(
                         text = if (hasAllFilesAccess) {
@@ -295,16 +291,13 @@ fun StartupGatewayScreen(
 
             Spacer(Modifier.height(20.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
+            val actions: @Composable (Modifier) -> Unit = { cardModifier ->
                 GatewayActionCard(
                     title = "New Project",
                     body = "Create a starter workspace with a proper structure and open it immediately.",
                     icon = Icons.Default.AddBox,
                     accent = KineticColors.tertiary,
-                    modifier = Modifier.weight(1f),
+                    modifier = cardModifier,
                     onClick = { showNewProjectDialog = true },
                 )
                 GatewayActionCard(
@@ -312,7 +305,7 @@ fun StartupGatewayScreen(
                     body = "Jump into an existing workspace using Android's document tree picker.",
                     icon = Icons.Default.FolderOpen,
                     accent = KineticColors.primary,
-                    modifier = Modifier.weight(1f),
+                    modifier = cardModifier,
                     onClick = openWorkspacePicker,
                 )
                 GatewayActionCard(
@@ -320,9 +313,20 @@ fun StartupGatewayScreen(
                     body = "Sign in with GitHub to browse repos, or paste an HTTPS URL and clone to device storage.",
                     icon = Icons.Default.Link,
                     accent = KineticColors.railAccent,
-                    modifier = Modifier.weight(1f),
+                    modifier = cardModifier,
                     onClick = { showCloneDialog = true },
                 )
+            }
+            BoxWithConstraints {
+                if (maxWidth < 600.dp) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        actions(Modifier.fillMaxWidth())
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        actions(Modifier.weight(1f))
+                    }
+                }
             }
 
             Spacer(Modifier.height(22.dp))
@@ -347,12 +351,7 @@ fun StartupGatewayScreen(
                             modifier = Modifier.padding(start = 10.dp),
                         )
                     }
-                    Text(
-                        text = "Reopen something recent without dropping straight into an empty shell.",
-                        color = KineticColors.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(top = 6.dp, bottom = 10.dp),
-                    )
+                    Spacer(Modifier.height(10.dp))
                     if (recentWorkspaces.isEmpty()) {
                         Text(
                             text = "No recent workspaces yet. Open a folder or create a project to"
@@ -424,12 +423,6 @@ private fun GatewayActionCard(
                 color = KineticColors.onSurfaceVariant,
                 modifier = Modifier.padding(top = 8.dp),
             )
-            TextButton(
-                onClick = onClick,
-                modifier = Modifier.padding(top = 8.dp),
-            ) {
-                Text("Open")
-            }
         }
     }
 }

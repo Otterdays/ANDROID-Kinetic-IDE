@@ -2,7 +2,6 @@ package com.tabletaide.ide.ui
 
 import android.content.Context
 import android.net.Uri
-import android.os.Environment
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.tabletaide.ide.IdeConstants
@@ -49,7 +48,10 @@ import com.tabletaide.ide.data.RecentWorkspaceEntry
 import com.tabletaide.ide.data.RecentWorkspacesStore
 import com.tabletaide.ide.data.RunCommandDialogState
 import com.tabletaide.ide.data.StarterProjectTemplate
+import com.tabletaide.ide.data.WorkspaceChange
 import com.tabletaide.ide.data.WorkspaceMutationBus
+import com.tabletaide.ide.data.WorkspaceSearch
+import com.tabletaide.ide.data.WorkspaceSearchState
 import com.tabletaide.ide.data.WorkspaceRepository
 import com.tabletaide.ide.ui.theme.KineticThemeMode
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -60,7 +62,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -77,14 +82,25 @@ data class EditorTab(
     val scrollPx: Int = 0,
     val selectionStart: Int = 0,
     val selectionEnd: Int = 0,
+    /** Bumped when the text changes from outside the text field (undo, reload, jump to line). */
+    val revision: Int = 0,
+    /** The file changed on disk while this buffer had unsaved edits. Autosave must not clobber it. */
+    val conflicted: Boolean = false,
 ) {
     val dirty: Boolean get() = content != lastPersisted
 }
 
-enum class RailSection { Projects, Explorer, Search, Extensions }
+data class EditorPrefs(val fontSizeSp: Int = 14, val wordWrap: Boolean = false) {
+    companion object {
+        val FONT_RANGE = 10..28
+    }
+}
+
+enum class RailSection { Explorer, Search }
 enum class AppLaunchSurface { BOOTING, STARTUP_GATEWAY, IDE_SHELL }
 
 private const val UndoDebounceMs = 450L
+private const val SearchDebounceMs = 350L
 private const val AutosaveIntervalMs = 45_000L
 private const val DraftPeriodicMs = 12_000L
 private const val MaxUndoSteps = 80
@@ -94,6 +110,7 @@ private const val MaxUndoStepsLargeBuffer = 24
 class IdeViewModel @Inject constructor(
     private val workspace: WorkspaceRepository,
     mutationBus: WorkspaceMutationBus,
+    private val workspaceSearch: WorkspaceSearch,
     private val sessionStore: EditorSessionStore,
     private val explorerPins: ExplorerPinsStore,
     private val recentWorkspacesStore: RecentWorkspacesStore,
@@ -190,15 +207,28 @@ class IdeViewModel @Inject constructor(
     private var gitRepository: GitRepositoryReady? = null
     private var gitSnapshot: GitStatusSnapshot? = null
 
+    private val _searchState = MutableStateFlow(WorkspaceSearchState())
+    val searchState: StateFlow<WorkspaceSearchState> = _searchState.asStateFlow()
+    private var searchJob: Job? = null
+
+    private val _editorPrefs = MutableStateFlow(
+        EditorPrefs(
+            fontSizeSp = uiPrefs.getInt("editor_font_size", EditorPrefs().fontSizeSp),
+            wordWrap = uiPrefs.getBoolean("editor_word_wrap", EditorPrefs().wordWrap),
+        ),
+    )
+    val editorPrefs: StateFlow<EditorPrefs> = _editorPrefs.asStateFlow()
+
     init {
-        mutationBus.writes
-            .onEach { path ->
-                val idx = _tabs.value.indexOfFirst { it.path == path }
-                if (idx >= 0 && !_tabs.value[idx].dirty) {
-                    reloadTabAt(idx)
-                }
-                refreshExplorerBranchForPath(path)
-            }
+        mutationBus.changes
+            .onEach(::onWorkspaceChange)
+            .launchIn(viewModelScope)
+        // Shell commands change files behind our back; resync once each one ends.
+        commandRunner.uiState
+            .map { it.completedRuns }
+            .distinctUntilChanged()
+            .drop(1)
+            .onEach { syncWithDisk() }
             .launchIn(viewModelScope)
         commandRunner.events
             .onEach { _status.value = it }
@@ -206,7 +236,7 @@ class IdeViewModel @Inject constructor(
         viewModelScope.launch {
             while (isActive) {
                 delay(AutosaveIntervalMs)
-                autoSaveAllDirtyQuiet()
+                if (workspace.hasRoot()) flushDirtyTabs()
             }
         }
         viewModelScope.launch {
@@ -227,6 +257,70 @@ class IdeViewModel @Inject constructor(
     }
 
     fun hasWorkspaceRoot(): Boolean = workspace.hasRoot()
+
+    private fun onWorkspaceChange(change: WorkspaceChange) {
+        when (change) {
+            is WorkspaceChange.Written -> if (!change.fromEditor) {
+                val tab = _tabs.value.firstOrNull { it.path == change.path }
+                when {
+                    tab == null -> Unit
+                    tab.dirty -> flagIfDiskDiffers(change.path)
+                    else -> reloadTab(change.path)
+                }
+            }
+            is WorkspaceChange.Deleted -> {
+                // Tabs with unsaved edits stay open: they hold the only remaining copy.
+                _tabs.value
+                    .filter { isSameOrInside(it.path, change.path) && !it.dirty }
+                    .forEach { tab -> closeTabUnchecked(_tabs.value.indexOfFirst { it.path == tab.path }) }
+            }
+            is WorkspaceChange.Renamed -> remapTabs(change.path, change.newPath)
+        }
+        refreshExplorerBranchForPath((change as? WorkspaceChange.Renamed)?.newPath ?: change.path)
+    }
+
+    /** Picks up outside edits: reloads clean tabs and flags dirty ones whose file has moved on. */
+    fun syncWithDisk() {
+        if (!workspace.hasRoot()) return
+        _tabs.value.forEach { if (it.dirty) flagIfDiskDiffers(it.path) else reloadTab(it.path) }
+        refreshTree()
+    }
+
+    private fun flagIfDiskDiffers(path: String) {
+        viewModelScope.launch {
+            val disk = workspace.readText(path).getOrNull() ?: return@launch
+            val tab = _tabs.value.firstOrNull { it.path == path } ?: return@launch
+            if (!tab.dirty || tab.conflicted || disk == tab.lastPersisted || disk == tab.content) return@launch
+            markConflicted(path)
+        }
+    }
+
+    private fun markConflicted(path: String) {
+        updateTab(path) { it.copy(conflicted = true) }
+        _status.value = "${path.substringAfterLast('/')} changed on disk while you were editing. " +
+            "Save again to keep your version, or close the tab to discard it."
+    }
+
+    private fun updateTab(path: String, transform: (EditorTab) -> EditorTab) {
+        _tabs.update { list -> list.map { if (it.path == path) transform(it) else it } }
+    }
+
+    private fun isSameOrInside(path: String, parent: String): Boolean =
+        path == parent || path.startsWith("$parent/")
+
+    /** Follows a renamed file, or every open file inside a renamed folder. */
+    private fun remapTabs(oldPath: String, newPath: String) {
+        val moved = _tabs.value.map { it.path }.filter { isSameOrInside(it, oldPath) }
+        moved.forEach { from ->
+            val to = newPath + from.removePrefix(oldPath)
+            remapEditorStacks(from, to)
+            updateTab(from) { it.copy(path = to, fileName = to.substringAfterLast('/')) }
+        }
+    }
+
+    fun consumeStatus() {
+        _status.value = null
+    }
 
     /** Open tabs + active file + optional selection snippet for the LLM system prompt ([TRACE: DOCS/ROADMAP.md] Epic 2.3). */
     fun buildAgentWorkspaceContext(): String {
@@ -257,6 +351,47 @@ class IdeViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    fun setSearchQuery(query: String) {
+        searchJob?.cancel()
+        _searchState.value = WorkspaceSearchState(query = query)
+        if (query.trim().length < 2 || !workspace.hasRoot()) return
+        searchJob = viewModelScope.launch {
+            delay(SearchDebounceMs)
+            _searchState.update { it.copy(searching = true) }
+            val (hits, capped) = workspaceSearch.search(query.trim())
+            _searchState.value = WorkspaceSearchState(
+                query = query,
+                hits = hits,
+                capped = capped,
+                completed = true,
+            )
+        }
+    }
+
+    fun openAtLine(path: String, line: Int) {
+        viewModelScope.launch {
+            openOrSelectRelativePath(path, path.substringAfterLast('/'))
+            goToLine(line)
+        }
+    }
+
+    fun goToLine(line: Int) {
+        val tab = _tabs.value.getOrNull(_selectedTabIndex.value) ?: return
+        val offset = lineStartOffset(tab.content, line)
+        updateTab(tab.path) {
+            it.copy(selectionStart = offset, selectionEnd = offset, revision = it.revision + 1)
+        }
+    }
+
+    fun setEditorPrefs(prefs: EditorPrefs) {
+        val safe = prefs.copy(fontSizeSp = prefs.fontSizeSp.coerceIn(EditorPrefs.FONT_RANGE))
+        uiPrefs.edit()
+            .putInt("editor_font_size", safe.fontSizeSp)
+            .putBoolean("editor_word_wrap", safe.wordWrap)
+            .apply()
+        _editorPrefs.value = safe
     }
 
     fun setRailSection(section: RailSection) {
@@ -531,6 +666,7 @@ class IdeViewModel @Inject constructor(
                     val nl = prev.length
                     t.copy(
                         content = prev,
+                        revision = t.revision + 1,
                         selectionStart = t.selectionStart.coerceIn(0, nl),
                         selectionEnd = t.selectionEnd.coerceIn(0, nl),
                     )
@@ -556,6 +692,7 @@ class IdeViewModel @Inject constructor(
                     val nl = next.length
                     t.copy(
                         content = next,
+                        revision = t.revision + 1,
                         selectionStart = t.selectionStart.coerceIn(0, nl),
                         selectionEnd = t.selectionEnd.coerceIn(0, nl),
                     )
@@ -568,19 +705,34 @@ class IdeViewModel @Inject constructor(
     }
 
     fun openWorkspaceRoot(treeUri: Uri) {
+        viewModelScope.launch { switchWorkspace(treeUri) }
+    }
+
+    /** False when unsaved work in the current workspace could not be written, so we stayed put. */
+    private suspend fun switchWorkspace(treeUri: Uri): Boolean {
+        if (workspace.hasRoot()) {
+            flushDirtyTabs()
+            _tabs.value.firstOrNull { it.dirty }?.let { unsaved ->
+                _status.value = "${unsaved.fileName} has unsaved changes. Save or close it before switching."
+                return false
+            }
+        }
         burstJobs.values.forEach { it.cancel() }
         burstJobs.clear()
         burstBaselineByPath.clear()
         undoByPath.clear()
         redoByPath.clear()
+        searchJob?.cancel()
+        _searchState.value = WorkspaceSearchState()
+        _explorerTreeFilterQuery.value = ""
+        _tabs.value = emptyList()
+        _selectedTabIndex.value = 0
         workspace.setRootFromUri(treeUri)
         resetExplorerTreeModel()
         explorerPins.bindWorkspace(treeUri)
         commandRunner.bindWorkspace(treeUri)
         recentWorkspacesStore.recordWorkspace(treeUri, workspace.displayNameForTreeUri(treeUri))
         refreshTree()
-        _tabs.value = emptyList()
-        _selectedTabIndex.value = 0
         _status.value = "Workspace opened"
         _railSection.value = RailSection.Explorer
         _appLaunchSurface.value = AppLaunchSurface.IDE_SHELL
@@ -588,6 +740,7 @@ class IdeViewModel @Inject constructor(
         _gitCommitDialogState.value = GitCommitDialogState()
         bumpUndoRedo()
         persistDraftIfPossible()
+        return true
     }
 
     /** Best-effort session restore ([TRACE: DOCS/ROADMAP.md] Epic 1.1 crash-safe drafts). */
@@ -627,6 +780,8 @@ class IdeViewModel @Inject constructor(
         bumpUndoRedo()
         if (restored.isNotEmpty()) {
             _status.value = "Restored previous session (${restored.size} buffers)"
+            // The files may have changed since the snapshot was taken.
+            restored.forEach { if (it.dirty) flagIfDiskDiffers(it.path) else reloadTab(it.path) }
         }
         return true
     }
@@ -648,8 +803,9 @@ class IdeViewModel @Inject constructor(
         viewModelScope.launch {
             workspace.createStarterProject(parentTreeUri, projectName, template).fold(
                 onSuccess = { projectTreeUri ->
-                    openWorkspaceRoot(projectTreeUri)
-                    _status.value = "Created project ${projectName.trim()}"
+                    if (switchWorkspace(projectTreeUri)) {
+                        _status.value = "Created project ${projectName.trim()}"
+                    }
                 },
                 onFailure = { _status.value = it.message },
             )
@@ -661,7 +817,7 @@ class IdeViewModel @Inject constructor(
         return gitAuthStore.peek(remote.host)
     }
 
-    fun hasAllFilesAccess(): Boolean = Environment.isExternalStorageManager()
+    fun hasAllFilesAccess(): Boolean = com.tabletaide.ide.data.hasAllFilesAccess()
 
     fun clearCloneFeedback() {
         _cloneUiState.value = GitCloneUiState()
@@ -898,6 +1054,11 @@ class IdeViewModel @Inject constructor(
             },
         )
     }
+
+    /** Runs a line typed into the terminal. True when it started. */
+    fun runCommand(command: String): Boolean = commandRunner.run(command)
+        .onFailure { _status.value = it.message ?: "Could not start the command." }
+        .isSuccess
 
     fun rerunLastCommand() {
         commandRunner.rerunLastCommand().onFailure {
@@ -1211,8 +1372,11 @@ class IdeViewModel @Inject constructor(
                                 )
                                 return@launch
                             }
-                            openWorkspaceRoot(repoTreeUri)
-                            _status.value = "Cloned ${result.remote.repoName}"
+                            if (switchWorkspace(repoTreeUri)) {
+                                _status.value = "Cloned ${result.remote.repoName}"
+                            } else {
+                                _cloneUiState.value = GitCloneUiState()
+                            }
                         }
                         is GitCloneFailure -> {
                             _cloneUiState.value = GitCloneUiState(
@@ -1250,6 +1414,15 @@ class IdeViewModel @Inject constructor(
                 },
             ),
         )
+    }
+
+    /** All files access is granted in system settings, so re-check when the user comes back. */
+    fun onAppResumed() {
+        if (!workspace.hasRoot()) return
+        if (hasAllFilesAccess() != commandRunner.uiState.value.available && !commandRunner.uiState.value.busy) {
+            commandRunner.bindWorkspace(workspace.rootTreeUriOrNull())
+        }
+        syncWithDisk()
     }
 
     fun refreshTree() {
@@ -1501,7 +1674,7 @@ class IdeViewModel @Inject constructor(
         _tabs.value.getOrNull(oldIdx)?.let { oldTab ->
             commitPendingBurstImmediately(oldTab.path)
             viewModelScope.launch {
-                autosaveTabIfDirty(oldIdx)
+                autosaveTab(oldTab.path)
                 persistDraftIfPossible()
             }
         }
@@ -1510,28 +1683,13 @@ class IdeViewModel @Inject constructor(
 
     /** Save then close ([TRACE: DOCS/ROADMAP.md] dirty tab guard). */
     fun saveDirtyTabThenClose(index: Int, onComplete: () -> Unit = {}) {
-        val tab = _tabs.value.getOrNull(index) ?: return onComplete()
+        val path = _tabs.value.getOrNull(index)?.path ?: return onComplete()
         viewModelScope.launch {
-            commitPendingBurstImmediately(tab.path)
-            workspace.writeText(tab.path, tab.content).fold(
-                onSuccess = {
-                    _tabs.update { tabs ->
-                        tabs.mapIndexed { i, t ->
-                            if (i == index) t.copy(lastPersisted = t.content) else t
-                        }
-                    }
-                    redoByPath[tab.path]?.clear()
-                    bumpUndoRedo()
-                    closeTabUnchecked(index)
-                    persistDraftIfPossible()
-                    _status.value = "Saved ${tab.fileName}"
-                    onComplete()
-                },
-                onFailure = {
-                    _status.value = it.message
-                    onComplete()
-                },
-            )
+            if (persistTab(path)) {
+                closeTabUnchecked(_tabs.value.indexOfFirst { it.path == path })
+                _status.value = "Saved ${path.substringAfterLast('/')}"
+            }
+            onComplete()
         }
     }
 
@@ -1567,8 +1725,9 @@ class IdeViewModel @Inject constructor(
         }
     }
 
-    fun onEditorValueChange(rawText: String, selectionStart: Int, selectionEnd: Int) {
-        val idx = _selectedTabIndex.value
+    /** [path] pins the edit to its own buffer even if the selected tab changes mid-keystroke. */
+    fun onEditorValueChange(path: String, rawText: String, selectionStart: Int, selectionEnd: Int) {
+        val idx = _tabs.value.indexOfFirst { it.path == path }
         if (idx !in _tabs.value.indices) return
         val tab = _tabs.value[idx]
         val len = rawText.length
@@ -1635,13 +1794,7 @@ class IdeViewModel @Inject constructor(
                 onSuccess = { newRel ->
                     val nm = newRel.substringAfterLast('/')
                     val oldPath = item.path
-                    remapEditorStacks(oldPath, newRel)
-                    _tabs.update { tabs ->
-                        tabs.map { t ->
-                            if (t.path != oldPath) t
-                            else t.copy(path = newRel, fileName = nm)
-                        }
-                    }
+                    remapTabs(oldPath, newRel)
                     expandExplorerAncestors(newRel)
                     refreshExplorerBranchForPath(newRel)
                     persistDraftIfPossible()
@@ -1673,9 +1826,9 @@ class IdeViewModel @Inject constructor(
         viewModelScope.launch {
             workspace.deleteNode(item.path).fold(
                 onSuccess = {
-                    val ix = _tabs.value.indexOfFirst { it.path == item.path }
-                    if (ix >= 0) {
-                        closeTabUnchecked(ix)
+                    // The user confirmed the delete, so unsaved buffers for it go too.
+                    _tabs.value.filter { isSameOrInside(it.path, item.path) }.forEach { tab ->
+                        closeTabUnchecked(_tabs.value.indexOfFirst { it.path == tab.path })
                     }
                     refreshExplorerBranchForPath(item.path)
                     persistDraftIfPossible()
@@ -1688,42 +1841,77 @@ class IdeViewModel @Inject constructor(
     }
 
     fun saveCurrentFile() {
-        val idx = _selectedTabIndex.value
-        saveTabAt(idx)
+        val tab = _tabs.value.getOrNull(_selectedTabIndex.value) ?: run {
+            _status.value = "No file open"
+            return
+        }
+        viewModelScope.launch {
+            if (persistTab(tab.path)) _status.value = "Saved ${tab.fileName}"
+            persistDraftIfPossible()
+        }
     }
 
     fun saveAllDirtyTabs() {
         viewModelScope.launch {
-            val indices = _tabs.value.indices.filter { _tabs.value[it].dirty }
-            if (indices.isEmpty()) {
+            val paths = _tabs.value.filter { it.dirty }.map { it.path }
+            if (paths.isEmpty()) {
                 _status.value = "Nothing to save"
                 return@launch
             }
-            var failures = 0
-            indices.forEach { i ->
-                val tab = _tabs.value[i]
-                commitPendingBurstImmediately(tab.path)
-                workspace.writeText(tab.path, tab.content).fold(
-                    onSuccess = {
-                        _tabs.update { list ->
-                            list.mapIndexed { j, t ->
-                                if (j == i) t.copy(lastPersisted = t.content) else t
-                            }
-                        }
-                        redoByPath[tab.path]?.clear()
-                        bumpUndoRedo()
-                    },
-                    onFailure = {
-                        failures++
-                        _status.value = it.message
-                    },
-                )
-            }
-            if (failures == 0) {
-                _status.value = "Saved ${indices.size} file(s)"
+            if (paths.count { persistTab(it) } == paths.size) {
+                _status.value = "Saved ${paths.size} file(s)"
             }
             persistDraftIfPossible()
         }
+    }
+
+    /**
+     * Writes one buffer. Only the text that reached the disk is marked saved: keystrokes typed while
+     * the write was running stay dirty, and tabs are found by path because indices can shift.
+     */
+    private suspend fun persistTab(path: String): Boolean {
+        commitPendingBurstImmediately(path)
+        val tab = _tabs.value.firstOrNull { it.path == path } ?: return false
+        val written = tab.content
+        // Something else may have changed the file since we read it. Never overwrite that silently;
+        // once the tab is marked as conflicted, saving again is the user's decision to keep theirs.
+        val disk = workspace.readText(path).getOrNull()
+        when (saveDecision(disk, written, tab.lastPersisted, tab.conflicted)) {
+            SaveDecision.Reload -> {
+                reloadTab(path)
+                return true
+            }
+            SaveDecision.Conflict -> {
+                markConflicted(path)
+                return false
+            }
+            SaveDecision.AlreadySaved -> {
+                updateTab(path) { it.copy(lastPersisted = written, conflicted = false) }
+                return true
+            }
+            SaveDecision.Write -> Unit
+        }
+        return workspace.writeText(path, written, fromEditor = true).fold(
+            onSuccess = {
+                updateTab(path) { it.copy(lastPersisted = written, conflicted = false) }
+                true
+            },
+            onFailure = {
+                _status.value = "Could not save ${tab.fileName}: ${it.message ?: "unknown error"}"
+                false
+            },
+        )
+    }
+
+    private suspend fun autosaveTab(path: String) {
+        val tab = _tabs.value.firstOrNull { it.path == path } ?: return
+        if (tab.dirty && !tab.conflicted) persistTab(path)
+    }
+
+    /** Saves every buffer that is safe to save, e.g. before the agent reads the files. */
+    suspend fun flushDirtyTabs() {
+        _tabs.value.filter { it.dirty }.forEach { autosaveTab(it.path) }
+        persistDraftIfPossible()
     }
 
     private fun bumpUndoRedo() {
@@ -1775,79 +1963,23 @@ class IdeViewModel @Inject constructor(
         bumpUndoRedo()
     }
 
-    private suspend fun autosaveTabIfDirty(tabIndex: Int) {
-        val tab = _tabs.value.getOrNull(tabIndex) ?: return
-        if (!tab.dirty) return
-        commitPendingBurstImmediately(tab.path)
-        workspace.writeText(tab.path, tab.content).fold(
-            onSuccess = {
-                val path = tab.path
-                _tabs.update { list ->
-                    list.map { t ->
-                        if (t.path == path) t.copy(lastPersisted = t.content) else t
-                    }
+    private fun reloadTab(path: String) {
+        viewModelScope.launch {
+            // Failing here just means the file is gone; the open buffer is still useful.
+            val text = workspace.readText(path).getOrNull() ?: return@launch
+            updateTab(path) { tab ->
+                if (tab.dirty || tab.content == text) {
+                    tab
+                } else {
+                    tab.copy(
+                        content = text,
+                        lastPersisted = text,
+                        selectionStart = tab.selectionStart.coerceAtMost(text.length),
+                        selectionEnd = tab.selectionEnd.coerceAtMost(text.length),
+                        revision = tab.revision + 1,
+                    )
                 }
-                redoByPath[path]?.clear()
-                bumpUndoRedo()
-            },
-            onFailure = {
-                _status.value = "Auto-save failed for ${tab.fileName}: ${it.message ?: "unknown error"}"
-            },
-        )
-    }
-
-    private fun autoSaveAllDirtyQuiet() {
-        if (!workspace.hasRoot()) return
-        viewModelScope.launch {
-            val dirtyIndices = _tabs.value.indices.filter { _tabs.value[it].dirty }
-            dirtyIndices.forEach { autosaveTabIfDirty(it) }
-            persistDraftIfPossible()
-        }
-    }
-
-    private fun reloadTabAt(index: Int) {
-        val tab = _tabs.value.getOrNull(index) ?: return
-        val path = tab.path
-        viewModelScope.launch {
-            if (_tabs.value.getOrNull(index)?.dirty == true) return@launch
-            workspace.readText(path).fold(
-                onSuccess = { text ->
-                    _tabs.update { tabs ->
-                        tabs.mapIndexed { i, t ->
-                            if (i == index) {
-                                t.copy(content = text, lastPersisted = text)
-                            } else {
-                                t
-                            }
-                        }
-                    }
-                },
-                onFailure = { _status.value = it.message },
-            )
-        }
-    }
-
-    private fun saveTabAt(index: Int) {
-        val tab = _tabs.value.getOrNull(index) ?: run {
-            _status.value = "No file open"
-            return
-        }
-        viewModelScope.launch {
-            commitPendingBurstImmediately(tab.path)
-            workspace.writeText(tab.path, tab.content).fold(
-                onSuccess = {
-                    _tabs.update { tabs ->
-                        tabs.mapIndexed { i, t ->
-                            if (i == index) t.copy(lastPersisted = t.content) else t
-                        }
-                    }
-                    redoByPath[tab.path]?.clear()
-                    bumpUndoRedo()
-                    _status.value = "Saved ${tab.fileName}"
-                    persistDraftIfPossible()
-                },
-                onFailure = { _status.value = it.message },
-            )
+            }
         }
     }
 

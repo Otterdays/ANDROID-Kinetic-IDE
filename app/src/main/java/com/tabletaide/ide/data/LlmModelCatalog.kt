@@ -9,7 +9,6 @@ data class LlmModelOption(
 
 enum class ProviderModelStatus {
     NoKey,
-    NotListed,
     Loading,
     Ready,
     Failed,
@@ -40,29 +39,16 @@ data class ModelPickerUiState(
 }
 
 object ModelCatalogBuilder {
-    private val LISTED_PROVIDERS = setOf(
-        LlmProvider.GEMINI,
-        LlmProvider.OPENROUTER,
-    )
-
-    fun initialSections(credentials: LlmCredentialState, loading: Boolean): Map<LlmProvider, ProviderModelSection> =
+    fun initialSections(credentials: LlmCredentialState): Map<LlmProvider, ProviderModelSection> =
         LlmProvider.entries.associateWith { provider ->
             when {
                 !credentials.hasKey(provider) -> ProviderModelSection(
                     provider = provider,
                     status = ProviderModelStatus.NoKey,
                 )
-                loading -> ProviderModelSection(
-                    provider = provider,
-                    status = ProviderModelStatus.Loading,
-                )
-                provider in LISTED_PROVIDERS -> ProviderModelSection(
-                    provider = provider,
-                    status = ProviderModelStatus.Loading,
-                )
                 else -> ProviderModelSection(
                     provider = provider,
-                    status = ProviderModelStatus.NotListed,
+                    status = ProviderModelStatus.Loading,
                 )
             }
         }
@@ -74,9 +60,6 @@ object ModelCatalogBuilder {
     ): ProviderModelSection {
         if (!hasKey) {
             return ProviderModelSection(provider = provider, status = ProviderModelStatus.NoKey)
-        }
-        if (provider !in LISTED_PROVIDERS) {
-            return ProviderModelSection(provider = provider, status = ProviderModelStatus.NotListed)
         }
         return fetchResult.fold(
             onSuccess = { models ->

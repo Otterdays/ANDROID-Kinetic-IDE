@@ -1,5 +1,24 @@
 package com.tabletaide.ide.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Switch
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.tabletaide.ide.ui.theme.KineticColors
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -46,9 +65,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -72,6 +89,7 @@ private fun snapEditorAgentFraction(value: Float): Float {
     return if (kotlin.math.abs(nearest - c) <= 0.11f) nearest else c
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TabletIdeScreen(
     ideVm: IdeViewModel = hiltViewModel(),
@@ -117,15 +135,8 @@ fun TabletIdeScreen(
 
     val activeTab = tabs.getOrNull(selectedTabIndex)
     val activePath = activeTab?.path
-    val editorText = activeTab?.content ?: ""
-    val len = editorText.length
-    val editorField = TextFieldValue(
-        editorText,
-        TextRange(
-            activeTab?.selectionStart?.coerceIn(0, len) ?: 0,
-            activeTab?.selectionEnd?.coerceIn(0, len) ?: 0,
-        ),
-    )
+    val searchState by ideVm.searchState.collectAsState()
+    val editorPrefs by ideVm.editorPrefs.collectAsState()
 
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
@@ -139,13 +150,30 @@ fun TabletIdeScreen(
     var apiKeysDialogVisible by remember { mutableStateOf(false) }
     var settingsDialogVisible by remember { mutableStateOf(false) }
     var auditTimelineVisible by remember { mutableStateOf(false) }
+    var goToLineVisible by remember { mutableStateOf(false) }
     var editorAgentFraction by rememberSaveable { mutableFloatStateOf(0.65f) }
+    val screenWidth = LocalConfiguration.current.screenWidthDp
+    var sidePaneVisible by rememberSaveable { mutableStateOf(true) }
+    var terminalVisible by rememberSaveable { mutableStateOf(true) }
+    var agentVisible by rememberSaveable { mutableStateOf(screenWidth >= 1000) }
+    var compactPane by rememberSaveable { mutableStateOf(CompactPane.Files) }
+    var findVisible by rememberSaveable { mutableStateOf(false) }
+    var terminalFocused by remember { mutableStateOf(false) }
+
+    fun showSection(section: RailSection) {
+        ideVm.setRailSection(section)
+        sidePaneVisible = true
+        compactPane = if (section == RailSection.Search) CompactPane.Search else CompactPane.Files
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> ideVm.persistDraftIfPossible()
-                Lifecycle.Event.ON_RESUME -> hasAllFilesAccess = ideVm.hasAllFilesAccess()
+                Lifecycle.Event.ON_RESUME -> {
+                    hasAllFilesAccess = ideVm.hasAllFilesAccess()
+                    ideVm.onAppResumed()
+                }
                 else -> Unit
             }
         }
@@ -155,26 +183,10 @@ fun TabletIdeScreen(
 
     val openFolder = rememberWorkspaceTreePicker(onTreePicked = ideVm::openWorkspaceRoot)
 
-    val paletteCommands = remember(
-        tabs.size,
-        tabs.count { it.dirty },
-        undoRedoEpoch,
-        selectedTabIndex,
-        busy,
-        activePath,
-        gitRepoState.available,
-        gitRepoState.clean,
-        gitRepoState.pushReady,
-        gitRepoState.remoteHost,
-        gitRepoState.hasSavedAuth,
-        gitRepoState.branchName,
-        commandRunnerState.available,
-        commandRunnerState.busy,
-        commandRunnerState.lastCommand,
-        trustPolicyState.fileMutationMode,
-        trustPolicyState.destructiveMode,
-        trustPolicyState.commandMode,
-    ) {
+    // Built only while the palette is open, so it always reflects current state.
+    val paletteCommands = if (!commandPaletteVisible) {
+        emptyList()
+    } else {
         listOf(
             PaletteCommand(
                 title = "Open workspace",
@@ -186,7 +198,54 @@ fun TabletIdeScreen(
                 title = "Focus explorer",
                 subtitle = "Show file tree",
                 keywords = listOf("explorer", "tree", "sidebar"),
-                onInvoke = { ideVm.setRailSection(RailSection.Explorer) },
+                onInvoke = { showSection(RailSection.Explorer) },
+            ),
+            PaletteCommand(
+                title = "Search in files",
+                subtitle = "Ctrl+Shift+F",
+                keywords = listOf("search", "find", "grep", "text"),
+                onInvoke = { showSection(RailSection.Search) },
+            ),
+            PaletteCommand(
+                title = "Find and replace",
+                subtitle = "In the open file, Ctrl+F",
+                keywords = listOf("find", "replace"),
+                enabled = activeTab != null,
+                onInvoke = {
+                    compactPane = CompactPane.Editor
+                    findVisible = true
+                },
+            ),
+            PaletteCommand(
+                title = "Go to line",
+                subtitle = "Ctrl+G",
+                keywords = listOf("line", "jump"),
+                enabled = activeTab != null,
+                onInvoke = { goToLineVisible = true },
+            ),
+            PaletteCommand(
+                title = "Settings",
+                subtitle = "Theme, editor and agent permissions",
+                keywords = listOf("font", "wrap", "theme", "preferences"),
+                onInvoke = { settingsDialogVisible = true },
+            ),
+            PaletteCommand(
+                title = if (agentVisible) "Hide agent" else "Show agent",
+                subtitle = "Agent chat panel",
+                keywords = listOf("ai", "chat", "panel"),
+                onInvoke = {
+                    agentVisible = !agentVisible
+                    compactPane = CompactPane.Agent
+                },
+            ),
+            PaletteCommand(
+                title = if (terminalVisible) "Hide terminal" else "Show terminal",
+                subtitle = "Command output",
+                keywords = listOf("shell", "panel", "output"),
+                onInvoke = {
+                    terminalVisible = !terminalVisible
+                    compactPane = CompactPane.Terminal
+                },
             ),
             PaletteCommand(
                 title = "Save",
@@ -339,7 +398,7 @@ fun TabletIdeScreen(
             ),
             PaletteCommand(
                 title = "Clear agent chat",
-                subtitle = "Reset AI Architect conversation",
+                subtitle = "Start a new conversation",
                 keywords = listOf("clear", "chat", "agent", "ai"),
                 enabled = !busy,
                 onInvoke = { agentVm.clearConversation() },
@@ -406,6 +465,7 @@ fun TabletIdeScreen(
     LaunchedEffect(status) {
         val s = status ?: return@LaunchedEffect
         snackbar.showSnackbar(s)
+        ideVm.consumeStatus()
     }
 
     fun requestCloseTab(index: Int) {
@@ -455,9 +515,9 @@ fun TabletIdeScreen(
         ApiKeysDialog(
             credentials = credentials,
             onDismiss = { apiKeysDialogVisible = false },
-            onSave = { targetProvider, apiKey ->
-                agentVm.setApiKey(targetProvider, apiKey)
-                scope.launch { snackbar.showSnackbar("${targetProvider.displayName} API key saved") }
+            onSave = { keys ->
+                agentVm.setApiKeys(keys)
+                scope.launch { snackbar.showSnackbar("API keys saved") }
             },
         )
     }
@@ -470,6 +530,18 @@ fun TabletIdeScreen(
                 ideVm.setThemeMode(mode)
             },
             onTrustModeSelect = agentVm::setTrustPolicyMode,
+            editorPrefs = editorPrefs,
+            onEditorPrefsChange = ideVm::setEditorPrefs,
+        )
+    }
+    if (goToLineVisible && activeTab != null) {
+        GoToLineDialog(
+            lineCount = remember(activeTab.content) { activeTab.content.count { it == '\n' } + 1 },
+            onDismiss = { goToLineVisible = false },
+            onGo = {
+                compactPane = CompactPane.Editor
+                ideVm.goToLine(it)
+            },
         )
     }
     GitCommitDialog(
@@ -529,6 +601,19 @@ fun TabletIdeScreen(
                         commandPaletteVisible = true
                         true
                     }
+                    e.key == Key.F && e.isCtrlPressed -> {
+                        if (e.isShiftPressed) {
+                            showSection(RailSection.Search)
+                        } else if (tabs.isNotEmpty()) {
+                            compactPane = CompactPane.Editor
+                            findVisible = true
+                        }
+                        true
+                    }
+                    e.key == Key.G && e.isCtrlPressed && tabs.isNotEmpty() -> {
+                        goToLineVisible = true
+                        true
+                    }
                     e.key == Key.S && e.isCtrlPressed -> {
                         if (e.isShiftPressed) ideVm.saveAllDirtyTabs() else ideVm.saveCurrentFile()
                         true
@@ -550,19 +635,13 @@ fun TabletIdeScreen(
                 }
             },
     ) {
-        Row(Modifier.fillMaxSize()) {
-            KineticNavRail(
-                section = railSection,
-                onSection = ideVm::setRailSection,
-                onOpenWorkspace = openFolder,
-                onSearch = { commandPaletteVisible = true },
-                onExtensionsStub = {
-                    scope.launch { snackbar.showSnackbar("Extensions — coming soon") }
-                },
-                onOpenSettings = { settingsDialogVisible = true },
-            )
-            if (railSection != RailSection.Search && railSection != RailSection.Extensions) {
-                FileTreePane(
+        val openFile: (() -> Unit) -> Unit = { open ->
+            open()
+            compactPane = CompactPane.Editor
+        }
+        val sidePane: @Composable (RailSection, Modifier) -> Unit = { section, paneModifier ->
+            when (section) {
+                RailSection.Explorer -> FileTreePane(
                     rows = explorerTreeState.rows,
                     treeLoading = explorerTreeState.loading,
                     treeEmptyMessage = explorerTreeState.emptyMessage,
@@ -574,161 +653,208 @@ fun TabletIdeScreen(
                     recentPaths = explorerRecentsList,
                     hasWorkspaceRoot = ideVm.hasWorkspaceRoot(),
                     onOpenWorkspace = openFolder,
-                    onSelectFile = ideVm::openOrSelectFile,
+                    onSelectFile = { item -> openFile { ideVm.openOrSelectFile(item) } },
                     onToggleDirectory = ideVm::toggleExplorerDirectory,
-                    onOpenPinnedPath = ideVm::openExplorerPinnedPath,
+                    onOpenPinnedPath = { path -> openFile { ideVm.openExplorerPinnedPath(path) } },
                     onToggleFavoritePath = ideVm::toggleExplorerFavorite,
-                    onCreateFile = ideVm::explorerCreateEmptyFile,
+                    onCreateFile = { parent, name -> openFile { ideVm.explorerCreateEmptyFile(parent, name) } },
                     onCreateFolderRelative = ideVm::explorerCreateFolder,
                     onRename = ideVm::explorerRename,
                     onDuplicate = ideVm::explorerDuplicateFile,
                     onDelete = ideVm::explorerDelete,
-                    modifier = Modifier
-                        .width(220.dp)
-                        .fillMaxHeight()
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                    modifier = paneModifier,
+                )
+                RailSection.Search -> SearchPane(
+                    state = searchState,
+                    onQueryChange = ideVm::setSearchQuery,
+                    onOpenHit = { hit -> openFile { ideVm.openAtLine(hit.path, hit.line) } },
+                    modifier = paneModifier,
                 )
             }
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-            ) {
-                KineticTopBar(
-                    tabs = tabs,
-                    selectedIndex = selectedTabIndex,
-                    canUndoNow = canUndoNow,
-                    canRedoNow = canRedoNow,
-                    gitState = gitRepoState,
-                    runnerBusy = commandRunnerState.busy,
-                    onSelectTab = ideVm::selectTab,
-                    onCloseTab = ::requestCloseTab,
-                    onSave = ideVm::saveCurrentFile,
-                    onSaveAll = ideVm::saveAllDirtyTabs,
+        }
+        val editor: @Composable (Modifier) -> Unit = { paneModifier ->
+            Column(paneModifier) {
+                activePath?.let { BreadcrumbBar(it) }
+                CodeEditorPane(
+                    tab = activeTab,
+                    prefs = editorPrefs,
+                    findVisible = findVisible,
+                    onFindVisibleChange = { findVisible = it },
+                    onEdit = ideVm::onEditorValueChange,
                     onUndo = ideVm::undo,
                     onRedo = ideVm::redo,
-                    onOpenCommitDialog = ideVm::showCommitDialog,
-                    onExecute = {
-                        if (commandRunnerState.busy) {
-                            ideVm.cancelRunningCommand()
-                        } else {
-                            ideVm.showRunCommandDialog()
-                        }
-                    },
-                    agentBusy = busy,
+                    onScrollPxCommitted = ideVm::reportEditorScroll,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
                 )
-                CapabilityBanner(
-                    hasWorkspaceRoot = ideVm.hasWorkspaceRoot(),
-                    hasAllFilesAccess = hasAllFilesAccess,
-                    gitState = gitRepoState,
-                    runnerState = commandRunnerState,
-                    onOpenAllFilesAccess = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            context.startActivity(
-                                Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-                                    data = Uri.parse("package:${context.packageName}")
-                                },
-                            )
-                        }
-                    },
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                )
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                ) {
-                    val totalPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
-                    val editorW = clampEditorAgentFraction(editorAgentFraction)
-                    Row(Modifier.fillMaxSize()) {
-                        Column(
-                            modifier = Modifier
-                                .weight(editorW)
-                                .fillMaxHeight(),
-                        ) {
-                            BreadcrumbBar(activePath)
-                            CodeEditorPane(
-                                value = editorField,
-                                onValueChange = { tv ->
-                                    ideVm.onEditorValueChange(
-                                        tv.text,
-                                        tv.selection.start,
-                                        tv.selection.end,
-                                    )
-                                },
-                                tabPath = activePath,
-                                scrollInitialPx = activeTab?.scrollPx ?: 0,
-                                onScrollPxCommitted = { path, px ->
-                                    ideVm.reportEditorScroll(path, px)
-                                },
-                                enabled = tabs.isNotEmpty(),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth(),
-                            )
-                            TerminalPanel(
-                                runnerState = commandRunnerState,
-                                onRun = ideVm::showRunCommandDialog,
-                                onCancel = ideVm::cancelRunningCommand,
-                                onClear = ideVm::clearRunnerOutput,
-                                modifier = Modifier
-                                    .height(192.dp)
-                                    .fillMaxWidth(),
-                            )
-                        }
-                        EditorAgentSplitDivider(
-                            totalWidthPx = totalPx,
-                            onDragFractionDelta = { delta ->
-                                editorAgentFraction =
-                                    clampEditorAgentFraction(editorAgentFraction + delta)
+            }
+        }
+        val terminal: @Composable (Modifier, (() -> Unit)?) -> Unit = { paneModifier, onCollapse ->
+            TerminalPanel(
+                runnerState = commandRunnerState,
+                onRunCommand = { command ->
+                    // Commands read the files on disk, so unsaved edits have to get there first.
+                    scope.launch {
+                        ideVm.flushDirtyTabs()
+                        ideVm.runCommand(command)
+                    }
+                    true
+                },
+                onCancel = ideVm::cancelRunningCommand,
+                onClear = ideVm::clearRunnerOutput,
+                onFocusChange = { terminalFocused = it },
+                onCollapse = onCollapse,
+                modifier = paneModifier,
+            )
+        }
+        val agent: @Composable (Modifier) -> Unit = { paneModifier ->
+            AgentChatPanel(
+                lines = chatLines,
+                busy = busy,
+                enhancingPrompt = enhancingPrompt,
+                error = agentError,
+                selection = modelSelection,
+                credentials = credentials,
+                modelPickerState = modelPickerState,
+                telemetrySummary = telemetrySummary,
+                composerDraft = composerDraft,
+                onDraftChange = agentVm::updateComposerDraft,
+                onSend = {
+                    scope.launch {
+                        ideVm.flushDirtyTabs()
+                        agentVm.sendComposerDraft(ideVm.buildAgentWorkspaceContext())
+                    }
+                },
+                onEnhancePrompt = { agentVm.enhanceComposerDraft(ideVm.buildAgentWorkspaceContext()) },
+                onStop = agentVm::stopAgent,
+                onClear = agentVm::clearConversation,
+                onModelSelect = agentVm::setSelection,
+                onLoadModels = { agentVm.loadModelCatalog(force = true) },
+                onOpenApiKeys = { apiKeysDialogVisible = true },
+                onRevertToolMutation = agentVm::revertToolMutation,
+                onApplyToolMutation = agentVm::applyToolMutation,
+                onRevertCommandMutation = agentVm::revertCommandMutation,
+                onReapplyCommandMutation = agentVm::reapplyCommandMutation,
+                modifier = paneModifier,
+            )
+        }
+        val topBar: @Composable (Boolean) -> Unit = { compactBar ->
+            KineticTopBar(
+                tabs = tabs,
+                selectedIndex = selectedTabIndex,
+                compact = compactBar,
+                canUndoNow = canUndoNow,
+                canRedoNow = canRedoNow,
+                gitState = gitRepoState,
+                runnerAvailable = commandRunnerState.available,
+                runnerBusy = commandRunnerState.busy,
+                onSelectTab = { index -> openFile { ideVm.selectTab(index) } },
+                onCloseTab = ::requestCloseTab,
+                onSave = ideVm::saveCurrentFile,
+                onUndo = ideVm::undo,
+                onRedo = ideVm::redo,
+                onOpenCommitDialog = { ideVm.showCommitDialog() },
+                onExecute = {
+                    if (commandRunnerState.busy) ideVm.cancelRunningCommand() else ideVm.showRunCommandDialog()
+                },
+                onOpenPalette = { commandPaletteVisible = true },
+            )
+        }
+        val banner: @Composable () -> Unit = {
+            CapabilityBanner(
+                hasWorkspaceRoot = ideVm.hasWorkspaceRoot(),
+                hasAllFilesAccess = hasAllFilesAccess,
+                gitState = gitRepoState,
+                runnerState = commandRunnerState,
+                onOpenAllFilesAccess = {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        context.startActivity(
+                            Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                data = Uri.parse("package:${context.packageName}")
                             },
-                            onDragEnd = {
-                                editorAgentFraction = snapEditorAgentFraction(editorAgentFraction)
-                            },
-                        )
-                        AgentChatPanel(
-                            lines = chatLines,
-                            busy = busy,
-                            enhancingPrompt = enhancingPrompt,
-                            error = agentError,
-                            selection = modelSelection,
-                            credentials = credentials,
-                            modelPickerState = modelPickerState,
-                            telemetrySummary = telemetrySummary,
-                            composerDraft = composerDraft,
-                            onDraftChange = agentVm::updateComposerDraft,
-                            onSend = {
-                                agentVm.sendComposerDraft(ideVm.buildAgentWorkspaceContext())
-                            },
-                            onEnhancePrompt = {
-                                agentVm.enhanceComposerDraft(ideVm.buildAgentWorkspaceContext())
-                            },
-                            onClear = agentVm::clearConversation,
-                            onModelSelect = agentVm::setSelection,
-                            onLoadModels = { agentVm.loadModelCatalog(force = true) },
-                            onOpenApiKeys = { apiKeysDialogVisible = true },
-                            onRevertToolMutation = agentVm::revertToolMutation,
-                            onApplyToolMutation = agentVm::applyToolMutation,
-                            onRevertCommandMutation = agentVm::revertCommandMutation,
-                            onReapplyCommandMutation = agentVm::reapplyCommandMutation,
-                            modifier = Modifier
-                                .weight(1f - editorW)
-                                .fillMaxHeight(),
                         )
                     }
+                },
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+        }
+        // The on-screen keyboard takes half the height, so give what is left to the focused pane.
+        val keyboardOpen = WindowInsets.isImeVisible
+        BackHandler(enabled = findVisible) { findVisible = false }
+        if (screenWidth < 720) {
+            BackHandler(enabled = !findVisible && compactPane != CompactPane.Files) {
+                compactPane = CompactPane.Files
+            }
+            Column(Modifier.fillMaxSize()) {
+                topBar(true)
+                if (!keyboardOpen) banner()
+                val pane = Modifier.weight(1f).fillMaxWidth()
+                val sideModifier = pane.background(KineticColors.surfaceContainerHigh)
+                when (compactPane) {
+                    CompactPane.Files -> sidePane(RailSection.Explorer, sideModifier)
+                    CompactPane.Search -> sidePane(RailSection.Search, sideModifier)
+                    CompactPane.Editor -> editor(pane)
+                    CompactPane.Terminal -> terminal(pane, null)
+                    CompactPane.Agent -> agent(pane)
                 }
-                KineticStatusBar(
-                    activePath = activePath,
-                    agentBusy = busy,
-                    gitState = gitRepoState,
+                if (!keyboardOpen) KineticBottomBar(compactPane) { compactPane = it }
+            }
+        } else {
+            Row(Modifier.fillMaxSize()) {
+                KineticNavRail(
+                    openSection = railSection.takeIf { sidePaneVisible },
+                    terminalVisible = terminalVisible,
+                    agentVisible = agentVisible,
+                    onSection = { section ->
+                        if (sidePaneVisible && railSection == section) sidePaneVisible = false else showSection(section)
+                    },
+                    onToggleTerminal = { terminalVisible = !terminalVisible },
+                    onToggleAgent = { agentVisible = !agentVisible },
+                    onOpenSettings = { settingsDialogVisible = true },
                 )
+                if (sidePaneVisible) {
+                    sidePane(
+                        railSection,
+                        Modifier.width(250.dp).fillMaxHeight().background(KineticColors.surfaceContainerHigh),
+                    )
+                }
+                Column(Modifier.weight(1f).fillMaxHeight()) {
+                    topBar(false)
+                    if (!keyboardOpen) banner()
+                    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                        val totalPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                        val editorWeight = clampEditorAgentFraction(editorAgentFraction)
+                        Row(Modifier.fillMaxSize()) {
+                            Column(Modifier.weight(editorWeight).fillMaxHeight()) {
+                                editor(Modifier.weight(1f).fillMaxWidth())
+                                if (terminalVisible && (!keyboardOpen || terminalFocused)) {
+                                    terminal(Modifier.height(220.dp).fillMaxWidth()) { terminalVisible = false }
+                                }
+                            }
+                            if (agentVisible) {
+                                EditorAgentSplitDivider(
+                                    totalWidthPx = totalPx,
+                                    onDragFractionDelta = { delta ->
+                                        editorAgentFraction = clampEditorAgentFraction(editorAgentFraction + delta)
+                                    },
+                                    onDragEnd = {
+                                        editorAgentFraction = snapEditorAgentFraction(editorAgentFraction)
+                                    },
+                                )
+                                agent(Modifier.weight(1f - editorWeight).fillMaxHeight())
+                            }
+                        }
+                    }
+                    if (!keyboardOpen) {
+                        KineticStatusBar(activeTab = activeTab, agentBusy = busy, gitState = gitRepoState)
+                    }
+                }
             }
         }
         SnackbarHost(
             hostState = snackbar,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(48.dp),
+                .padding(bottom = 72.dp, start = 16.dp, end = 16.dp),
         )
         IdeCommandPalette(
             visible = commandPaletteVisible,
@@ -758,6 +884,8 @@ private fun SettingsDialog(
     onDismiss: () -> Unit,
     onThemeSelect: (KineticThemeMode) -> Unit,
     onTrustModeSelect: (AgentToolRiskClass, AgentToolPolicyMode) -> Unit,
+    editorPrefs: EditorPrefs,
+    onEditorPrefsChange: (EditorPrefs) -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -775,6 +903,30 @@ private fun SettingsDialog(
                         selected = currentTheme == mode,
                         label = mode.displayName,
                         onClick = { onThemeSelect(mode) },
+                    )
+                }
+
+                Text(
+                    "Editor",
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(top = 12.dp),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Font size ${editorPrefs.fontSizeSp}", Modifier.weight(1f))
+                    IconButton(
+                        onClick = { onEditorPrefsChange(editorPrefs.copy(fontSizeSp = editorPrefs.fontSizeSp - 1)) },
+                        enabled = editorPrefs.fontSizeSp > EditorPrefs.FONT_RANGE.first,
+                    ) { Icon(Icons.Default.Remove, "Smaller text") }
+                    IconButton(
+                        onClick = { onEditorPrefsChange(editorPrefs.copy(fontSizeSp = editorPrefs.fontSizeSp + 1)) },
+                        enabled = editorPrefs.fontSizeSp < EditorPrefs.FONT_RANGE.last,
+                    ) { Icon(Icons.Default.Add, "Larger text") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Wrap long lines", Modifier.weight(1f))
+                    Switch(
+                        checked = editorPrefs.wordWrap,
+                        onCheckedChange = { onEditorPrefsChange(editorPrefs.copy(wordWrap = it)) },
                     )
                 }
 
@@ -865,7 +1017,7 @@ private fun SettingsRadioRow(
 private fun ApiKeysDialog(
     credentials: LlmCredentialState,
     onDismiss: () -> Unit,
-    onSave: (LlmProvider, String) -> Unit,
+    onSave: (Map<LlmProvider, String>) -> Unit,
 ) {
     var anthropicKey by remember(credentials.anthropicApiKey) {
         mutableStateOf(credentials.anthropicApiKey)
@@ -891,7 +1043,7 @@ private fun ApiKeysDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
             ) {
                 Text(
-                    "Keys are saved on this device and used immediately. Build-time local.properties keys still work as fallback.",
+                    "Keys are encrypted on this device and only sent to their own provider.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 ApiKeyField("Claude (Anthropic)", anthropicKey, { anthropicKey = it })
@@ -915,11 +1067,15 @@ private fun ApiKeysDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    onSave(LlmProvider.ANTHROPIC, anthropicKey)
-                    onSave(LlmProvider.GEMINI, geminiKey)
-                    onSave(LlmProvider.OPENAI, openAiKey)
-                    onSave(LlmProvider.GROK, grokKey)
-                    onSave(LlmProvider.OPENROUTER, openRouterKey)
+                    onSave(
+                        mapOf(
+                            LlmProvider.ANTHROPIC to anthropicKey,
+                            LlmProvider.GEMINI to geminiKey,
+                            LlmProvider.OPENAI to openAiKey,
+                            LlmProvider.GROK to grokKey,
+                            LlmProvider.OPENROUTER to openRouterKey,
+                        ),
+                    )
                     onDismiss()
                 },
             ) {
@@ -940,8 +1096,39 @@ private fun ApiKeyField(
         onValueChange = onValueChange,
         label = { Text(label) },
         singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 10.dp),
+    )
+}
+
+@Composable
+private fun GoToLineDialog(lineCount: Int, onDismiss: () -> Unit, onGo: (Int) -> Unit) {
+    var draft by remember { mutableStateOf("") }
+    val line = draft.toIntOrNull()?.takeIf { it in 1..lineCount }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    fun go() {
+        line?.let(onGo) ?: return
+        onDismiss()
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Go to line") },
+        text = {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { text -> draft = text.filter(Char::isDigit) },
+                label = { Text("1 to $lineCount") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { go() }),
+                modifier = Modifier.focusRequester(focus),
+            )
+        },
+        confirmButton = { TextButton(onClick = ::go, enabled = line != null) { Text("Go") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

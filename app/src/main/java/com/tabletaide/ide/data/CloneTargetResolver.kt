@@ -12,7 +12,7 @@ private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.docu
 @Singleton
 class CloneTargetResolver @Inject constructor() {
     fun resolve(parentTreeUri: Uri, remote: GitRemoteSpec): CloneTargetResolution {
-        if (!Environment.isExternalStorageManager()) {
+        if (!hasAllFilesAccess()) {
             return AllFilesAccessRequired(
                 userMessage = "Shared-folder git clone needs All files access so JGit can write the repo on device.",
             )

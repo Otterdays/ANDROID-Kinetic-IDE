@@ -3,6 +3,7 @@ package com.tabletaide.ide.data
 import android.content.Context
 import com.tabletaide.ide.BuildConfig
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -24,6 +25,8 @@ data class LlmCredentialState(
     val openAiApiKey: String = "",
     val grokApiKey: String = "",
     val openRouterApiKey: String = "",
+    /** Providers with a key compiled in from local.properties. */
+    val builtInProviders: Set<LlmProvider> = emptySet(),
 ) {
     fun storedKey(provider: LlmProvider): String = when (provider) {
         LlmProvider.ANTHROPIC -> anthropicApiKey
@@ -33,7 +36,8 @@ data class LlmCredentialState(
         LlmProvider.OPENROUTER -> openRouterApiKey
     }
 
-    fun hasKey(provider: LlmProvider): Boolean = storedKey(provider).isNotBlank()
+    fun hasKey(provider: LlmProvider): Boolean =
+        storedKey(provider).isNotBlank() || provider in builtInProviders
 
     fun hasAnyKey(): Boolean = LlmProvider.entries.any(::hasKey)
 }
@@ -59,11 +63,8 @@ class LlmProviderStore @Inject constructor(
 ) {
     private val prefs get() = context.getSharedPreferences("kinetic_llm_settings", Context.MODE_PRIVATE)
     private val providerKey = "llm_provider"
-    private val anthropicApiKey = "anthropic_api_key"
-    private val geminiApiKey = "gemini_api_key"
-    private val openAiApiKey = "openai_api_key"
-    private val grokApiKey = "grok_api_key"
-    private val openRouterApiKey = "openrouter_api_key"
+    private val cipher = KeystoreCipher("kinetic_llm_keys")
+    private val keyCache = ConcurrentHashMap<LlmProvider, String>()
 
     fun getProvider(): LlmProvider {
         val id = prefs.getString(providerKey, null) ?: return LlmProvider.ANTHROPIC
@@ -93,36 +94,55 @@ class LlmProviderStore @Inject constructor(
 
     fun getCredentialState(): LlmCredentialState {
         return LlmCredentialState(
-            anthropicApiKey = prefs.getString(anthropicApiKey, "").orEmpty(),
-            geminiApiKey = prefs.getString(geminiApiKey, "").orEmpty(),
-            openAiApiKey = prefs.getString(openAiApiKey, "").orEmpty(),
-            grokApiKey = prefs.getString(grokApiKey, "").orEmpty(),
-            openRouterApiKey = prefs.getString(openRouterApiKey, "").orEmpty(),
+            anthropicApiKey = readKey(LlmProvider.ANTHROPIC),
+            geminiApiKey = readKey(LlmProvider.GEMINI),
+            openAiApiKey = readKey(LlmProvider.OPENAI),
+            grokApiKey = readKey(LlmProvider.GROK),
+            openRouterApiKey = readKey(LlmProvider.OPENROUTER),
+            builtInProviders = LlmProvider.entries.filterTo(mutableSetOf()) { builtInKey(it).isNotBlank() },
         )
     }
 
     fun resolveApiKey(provider: LlmProvider): String {
-        val stored = getCredentialState().storedKey(provider)
-        if (stored.isNotBlank()) return stored
-        return when (provider) {
+        return readKey(provider).ifBlank { builtInKey(provider) }
+    }
+
+    private fun builtInKey(provider: LlmProvider): String =
+        when (provider) {
             LlmProvider.ANTHROPIC -> BuildConfig.ANTHROPIC_API_KEY
             LlmProvider.GEMINI -> BuildConfig.GEMINI_API_KEY
             LlmProvider.OPENAI -> BuildConfig.OPENAI_API_KEY
             LlmProvider.GROK -> BuildConfig.GROK_API_KEY
             LlmProvider.OPENROUTER -> BuildConfig.OPENROUTER_API_KEY
         }
-    }
 
     fun setApiKey(provider: LlmProvider, apiKey: String) {
-        val key = when (provider) {
-            LlmProvider.ANTHROPIC -> anthropicApiKey
-            LlmProvider.GEMINI -> geminiApiKey
-            LlmProvider.OPENAI -> openAiApiKey
-            LlmProvider.GROK -> grokApiKey
-            LlmProvider.OPENROUTER -> openRouterApiKey
-        }
-        prefs.edit().putString(key, apiKey.trim()).apply()
+        val trimmed = apiKey.trim()
+        val stored = if (trimmed.isEmpty()) "" else ENCRYPTED_PREFIX + cipher.encrypt(trimmed)
+        prefs.edit().putString(keyName(provider), stored).apply()
+        keyCache[provider] = trimmed
     }
 
+    private fun readKey(provider: LlmProvider): String = keyCache.getOrPut(provider) {
+        val raw = prefs.getString(keyName(provider), "").orEmpty()
+        when {
+            raw.isEmpty() -> ""
+            raw.startsWith(ENCRYPTED_PREFIX) -> cipher.decrypt(raw.removePrefix(ENCRYPTED_PREFIX)).orEmpty()
+            else -> {
+                // Older versions stored keys in plain text; upgrade them on first read.
+                runCatching { cipher.encrypt(raw) }.onSuccess {
+                    prefs.edit().putString(keyName(provider), ENCRYPTED_PREFIX + it).apply()
+                }
+                raw
+            }
+        }
+    }
+
+    private fun keyName(provider: LlmProvider): String = "${provider.id}_api_key"
+
     private fun modelKey(provider: LlmProvider): String = "llm_model_${provider.id}"
+
+    private companion object {
+        const val ENCRYPTED_PREFIX = "enc1:"
+    }
 }

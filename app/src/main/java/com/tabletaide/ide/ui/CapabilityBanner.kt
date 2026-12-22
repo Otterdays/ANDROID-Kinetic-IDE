@@ -9,13 +9,19 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -59,7 +65,9 @@ fun CapabilityBanner(
     val needsAllFilesAccess = hasWorkspaceRoot &&
         !hasAllFilesAccess &&
         notices.any { it.contains("All files access", ignoreCase = true) }
-    if (notices.isEmpty() && !needsAllFilesAccess) return
+    // Comes back only if the situation changes.
+    var dismissed by rememberSaveable(notices.joinToString()) { mutableStateOf(false) }
+    if (notices.isEmpty() || dismissed) return
 
     Column(
         modifier = modifier
@@ -82,18 +90,22 @@ fun CapabilityBanner(
             )
             Text(
                 text = if (hasWorkspaceRoot) {
-                    "Workspace capability check"
+                    "Some features are off"
                 } else {
                     "Workspace required"
                 },
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
             )
+            IconButton(onClick = { dismissed = true }) {
+                Icon(Icons.Default.Close, contentDescription = "Dismiss")
+            }
         }
         if (hasWorkspaceRoot) {
             Text(
-                text = "Use a shared-storage folder (Downloads/Documents) for git, push, and shell. Grant All files access when git or run is blocked.",
+                text = "Git and shell commands need All files access and a folder in shared storage, such as Documents.",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
