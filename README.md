@@ -41,7 +41,7 @@ Design reference (Kinetic Syntax — `stitch_sample_1`):
 | **DI** | Hilt + **KSP** (AGP 9 built-in Kotlin) |
 
 Roadmap: LSP, richer diagnostics/navigation, PTY/debugger-grade terminal work, deeper git flows,
-and Rust/NDK core — see [`claude_ide_recommendation.html`](claude_ide_recommendation.html) and
+and Rust/NDK core — see [`DOCS/claude_ide_recommendation.html`](DOCS/claude_ide_recommendation.html) and
 [`DOCS/ARCHITECTURE.md`](DOCS/ARCHITECTURE.md).
 
 ## Current limits
@@ -138,9 +138,9 @@ Full table: [`DOCS/SBOM.md`](DOCS/SBOM.md)
 | [`DOCS/CHANGELOG.md`](DOCS/CHANGELOG.md) | History |
 | [`DOCS/My_Thoughts.md`](DOCS/My_Thoughts.md) | Architecture decisions |
 
-Blueprint narrative: [`claude_ide_recommendation.html`](claude_ide_recommendation.html) · UI tokens: [`stitch_sample_1/DESIGN.md`](stitch_sample_1/DESIGN.md)
+Blueprint narrative: [`DOCS/claude_ide_recommendation.html`](DOCS/claude_ide_recommendation.html) · UI tokens: [`stitch_sample_1/DESIGN.md`](stitch_sample_1/DESIGN.md)
 
-**Repository:** [github.com/Otterdays/Kinetic-IDE](https://github.com/Otterdays/Kinetic-IDE)
+**Repository:** [github.com/Otterdays/ANDROID-Kinetic-IDE](https://github.com/Otterdays/ANDROID-Kinetic-IDE)
 
 ---
 
